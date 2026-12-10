@@ -1,0 +1,35 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"
+  included_files = ["server/**"]
+
+# Streaming endpoint for T3 AI Assistant (Netlify Functions v2 ReadableStream SSE)
+[[redirects]]
+  from = "/api/ai/chat-stream"
+  to = "/.netlify/functions/ai-stream"
+  status = 200
+  force = true
+
+# Forward all other /api/* requests to Express serverless adapter
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/api/:splat"
+  status = 200
+  force = true
+
+# SPA fallback for client-side routing (static files in dist/ are served first)
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+# Ensure index.html is always revalidated after a republish while hashed assets cache safely
+[[headers]]
+  for = "/index.html"
+  [headers.values]
+    Cache-Control = "no-cache, no-store, must-revalidate"
+

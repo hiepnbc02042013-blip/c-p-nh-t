@@ -1,0 +1,211 @@
+{
+  "adminCredentialHash": "e0bb57142267c858d93fc69b7b93367d:91a5d3f201ccad53e252f41cf2fdd49d34a3594fb93502b993f3373e251c2fdae8969103b310b71ac2bd28bd9c6e1d93822a938d5f7c51a28db6ee1389c4161f",
+  "users": [
+    {
+      "id": "u-admin-307e3e",
+      "name": "trần hữu hiệp",
+      "username": "trần hữu hiệp",
+      "email": "tranhuuhiep@to3-8c.edu.vn",
+      "passwordHash": "e0bb57142267c858d93fc69b7b93367d:91a5d3f201ccad53e252f41cf2fdd49d34a3594fb93502b993f3373e251c2fdae8969103b310b71ac2bd28bd9c6e1d93822a938d5f7c51a28db6ee1389c4161f",
+      "role": "admin",
+      "locked": false,
+      "memberId": "m-admin-99c033",
+      "createdAt": "2026-12-09T13:52:40.120Z",
+      "updatedAt": "2026-12-09T13:52:40.120Z"
+    }
+  ],
+  "members": [
+    {
+      "id": "m-admin-99c033",
+      "userId": "u-admin-307e3e",
+      "name": "trần hữu hiệp",
+      "role": "Quản trị viên Hệ thống",
+      "systemRole": "admin",
+      "studentCode": "8C-ADMIN",
+      "subjects": [
+        "Tin học",
+        "Quản trị"
+      ],
+      "bio": "Quản trị viên hệ thống cổng thông tin TỔ 3 CONNECT lớp 8C.",
+      "motto": "An toàn, minh bạch và gắn kết tập thể Tổ 3.",
+      "achievements": [
+        "Quản trị viên TỔ 3 CONNECT"
+      ],
+      "accentColor": "indigo",
+      "joinedAt": "2026-12-09T13:52:40.120Z",
+      "email": "tranhuuhiep@to3-8c.edu.vn"
+    },
+    {
+      "id": "m1",
+      "name": "Nguyễn Minh Anh",
+      "role": "Tổ trưởng Tổ 3",
+      "systemRole": "leader",
+      "studentCode": "8C-0301",
+      "subjects": [
+        "Ngữ văn",
+        "Tiếng Anh"
+      ],
+      "bio": "Tổ trưởng năng nổ của Tổ 3 lớp 8C. Luôn hỗ trợ kết nối các thành viên trong mọi hoạt động học tập và phong trào trường.",
+      "motto": "Đoàn kết là sức mạnh giúp Tổ 3 bứt phá mỗi ngày.",
+      "achievements": [
+        "Học sinh Giỏi cấp Trường",
+        "Giải Nhất Hùng biện Tiếng Anh 8C"
+      ],
+      "accentColor": "violet",
+      "joinedAt": "2025-09-05T07:30:00.000Z",
+      "isLeader": true
+    },
+    {
+      "id": "m2",
+      "name": "Trần Gia Bảo",
+      "role": "Tổ phó học tập",
+      "systemRole": "member",
+      "studentCode": "8C-0302",
+      "subjects": [
+        "Toán học",
+        "Tin học"
+      ],
+      "bio": "Phụ trách nhóm đôi bạn cùng tiến môn Toán & Tin học. Thích tổng hợp bộ đề ôn thi học kì cho cả tổ.",
+      "motto": "Không có bài toán nào khó nếu mình cùng nhau suy nghĩ.",
+      "achievements": [
+        "Giải Nhì Tin học trẻ cấp Quận",
+        "Thủ khoa Toán giữa kì I"
+      ],
+      "accentColor": "blue",
+      "joinedAt": "2025-09-05T07:30:00.000Z"
+    },
+    {
+      "id": "m3",
+      "name": "Lê Thảo Vy",
+      "role": "Tổ phó phong trào",
+      "systemRole": "member",
+      "studentCode": "8C-0303",
+      "subjects": [
+        "Ngữ văn",
+        "Mỹ thuật"
+      ],
+      "bio": "Phụ trách thiết kế báo tường, truyền thông sự kiện và các hoạt động văn nghệ, hội trại của Tổ 3.",
+      "motto": "Sáng tạo không giới hạn trong từng trang vở.",
+      "achievements": [
+        "Giải Nhất Báo tường 20/11",
+        "Cây viết trẻ triển vọng"
+      ],
+      "accentColor": "indigo",
+      "joinedAt": "2025-09-05T07:30:00.000Z"
+    },
+    {
+      "id": "m4",
+      "name": "Phạm Quốc Huy",
+      "role": "Thành viên · Phụ trách STEM",
+      "systemRole": "member",
+      "studentCode": "8C-0304",
+      "subjects": [
+        "Khoa học tự nhiên",
+        "Công nghệ"
+      ],
+      "bio": "Đam mê lắp ráp mô hình năng lượng xanh, thí nghiệm Vật lí và dẫn dắt nhóm dự án STEM lớp 8C.",
+      "motto": "Thử nghiệm, sai sót và khám phá điều mới.",
+      "achievements": [
+        "Giải Nhất Ngày hội STEM khối 8",
+        "Thành viên CLB Robotics"
+      ],
+      "accentColor": "sky",
+      "joinedAt": "2025-09-05T07:30:00.000Z"
+    },
+    {
+      "id": "m5",
+      "name": "Vũ Khánh Linh",
+      "role": "Thư ký Tổ 3",
+      "systemRole": "member",
+      "studentCode": "8C-0305",
+      "subjects": [
+        "Lịch sử & Địa lí",
+        "Giáo dục công dân"
+      ],
+      "bio": "Cập nhật lịch kiểm tra, điểm thi đua tuần và lưu trữ biên bản sinh hoạt Tổ 3 một cách khoa học.",
+      "motto": "Kỉ luật và chu đáo tạo nên tập thể vững vàng.",
+      "achievements": [
+        "Thư ký xuất sắc tháng 10",
+        "Giải Ba Sử – Địa cấp Trường"
+      ],
+      "accentColor": "blue",
+      "joinedAt": "2025-09-05T07:30:00.000Z"
+    },
+    {
+      "id": "m6",
+      "name": "Hoàng Đức Mạnh",
+      "role": "Thành viên · Thể thao",
+      "systemRole": "member",
+      "studentCode": "8C-0306",
+      "subjects": [
+        "Toán học",
+        "Giáo dục thể chất"
+      ],
+      "bio": "Đội trưởng đội kéo co và bóng đá của Tổ 3. Luôn mang lại tiếng cười và tinh thần thi đấu hết mình.",
+      "motto": "Khỏe để học tập tốt và gắn kết bạn bè.",
+      "achievements": [
+        "Huy chương Vàng Hội khỏe Phù Đổng",
+        "Tinh thần đồng đội tiêu biểu"
+      ],
+      "accentColor": "indigo",
+      "joinedAt": "2025-09-05T07:30:00.000Z"
+    },
+    {
+      "id": "m7",
+      "name": "Đặng Ngọc Hân",
+      "role": "Thành viên · CLB Đọc sách",
+      "systemRole": "member",
+      "studentCode": "8C-0307",
+      "subjects": [
+        "Tiếng Anh",
+        "Khoa học tự nhiên"
+      ],
+      "bio": "Yêu thích đọc sách khoa học, tổng hợp flashcard từ vựng Tiếng Anh và tham gia chiến dịch quyên góp sách.",
+      "motto": "Mỗi cuốn sách hay là một người bạn đồng hành.",
+      "achievements": [
+        "Đại sứ Văn hóa đọc lớp 8C",
+        "Top 3 Điểm cộng Tiếng Anh"
+      ],
+      "accentColor": "sky",
+      "joinedAt": "2025-09-05T07:30:00.000Z"
+    },
+    {
+      "id": "m8",
+      "name": "Bùi Tuấn Kiệt",
+      "role": "Thành viên · Kỹ thuật & Ảnh",
+      "systemRole": "member",
+      "studentCode": "8C-0308",
+      "subjects": [
+        "Tin học",
+        "Toán học"
+      ],
+      "bio": "Phụ trách máy chiếu, âm thanh lớp học và ghi lại những khoảnh khắc đẹp nhất của Tổ 3 lớp 8C.",
+      "motto": "Lưu giữ thanh xuân qua từng khung hình.",
+      "achievements": [
+        "Nhiếp ảnh gia nhí lớp 8C",
+        "Hỗ trợ kỹ thuật xuất sắc"
+      ],
+      "accentColor": "blue",
+      "joinedAt": "2025-09-05T07:30:00.000Z"
+    }
+  ],
+  "announcements": [],
+  "posts": [],
+  "documents": [],
+  "gallery": [],
+  "directMessages": [],
+  "auditLogs": [
+    {
+      "id": "log-84308a09",
+      "actorId": "u-admin-307e3e",
+      "actorName": "trần hữu hiệp",
+      "actorRole": "admin",
+      "action": "Cấp tài khoản Quản trị viên",
+      "targetType": "account",
+      "targetId": "u-admin-307e3e",
+      "targetName": "trần hữu hiệp",
+      "details": "Khởi tạo tài khoản Quản trị viên (ADMIN) cho trần hữu hiệp.",
+      "createdAt": "2026-12-09T13:52:40.120Z"
+    }
+  ]
+}

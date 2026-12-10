@@ -1,0 +1,6 @@
+{
+  "name": "TỔ 3 CONNECT",
+  "description": "Website thông báo, chia sẻ tài liệu học tập và giao lưu kết nối thành viên Tổ 3 lớp 8C.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
