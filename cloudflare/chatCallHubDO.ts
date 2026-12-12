@@ -301,13 +301,21 @@ export class ChatAndCallHubDO {
       }
 
       if (data.type === 'chat:send') {
+        const clientRequestId = sanitizeClientRequestId(data.clientRequestId);
+        const sendChatError = (errorMsg: string) => {
+          if (ws.readyState === 1) {
+            ws.send(
+              JSON.stringify({
+                type: 'chat:error',
+                ...(clientRequestId ? { clientRequestId } : {}),
+                error: errorMsg,
+              })
+            );
+          }
+        };
+
         if (!isSupabaseConfigured()) {
-          ws.send(
-            JSON.stringify({
-              type: 'chat:error',
-              error: 'Chưa cấu hình biến môi trường Supabase trên Cloudflare Workers.',
-            })
-          );
+          sendChatError('Chưa cấu hình biến môi trường Supabase trên Cloudflare Workers.');
           return;
         }
 
@@ -316,92 +324,101 @@ export class ChatAndCallHubDO {
         if (!bucket || bucket.resetAt <= now) {
           this.wsMessageRate.set(authedUserId, { count: 1, resetAt: now + 30_000 });
         } else if (bucket.count >= 30) {
-          ws.send(
-            JSON.stringify({
-              type: 'chat:error',
-              error: 'Bạn gửi tin nhắn quá nhanh. Vui lòng chờ vài giây.',
-            })
-          );
+          sendChatError('Bạn gửi tin nhắn quá nhanh. Vui lòng chờ vài giây.');
           return;
         } else {
           bucket.count += 1;
         }
 
-        const activeSender = await supabaseData.getAuthUserById(authedUserId);
-        if (!activeSender || activeSender.locked) return;
-
-        const receiverId = sanitizeText(data.receiverId, 80);
-        const content = sanitizeText(data.content, 2000);
-        const safeAttachment = sanitizeWsAttachment(data.attachment);
-        const clientRequestId = sanitizeClientRequestId(data.clientRequestId);
-        if (!receiverId || (!content && !safeAttachment)) return;
-
-        let safeReplyTo: MessageQuote | undefined;
-        const rawReplyId = sanitizeText(data.replyTo?.id, 80);
-        if (rawReplyId) {
-          const quoted = await supabaseData.getDirectMessageById(rawReplyId).catch(() => null);
-          if (
-            quoted &&
-            ((quoted.senderId === activeSender.id && quoted.receiverId === receiverId) ||
-              (quoted.senderId === receiverId && quoted.receiverId === activeSender.id))
-          ) {
-            safeReplyTo = {
-              id: quoted.id,
-              senderId: quoted.senderId,
-              senderName: quoted.senderName,
-              content: quoted.content.slice(0, 220),
-              ...(quoted.attachment
-                ? {
-                    attachmentKind: quoted.attachment.kind,
-                    attachmentFileName: quoted.attachment.fileName,
-                  }
-                : {}),
-            };
+        try {
+          const activeSender = await supabaseData.getAuthUserById(authedUserId);
+          if (!activeSender || activeSender.locked) {
+            sendChatError('Tài khoản không hợp lệ hoặc đã bị khóa.');
+            return;
           }
-        }
 
-        let safeForwardedFrom: MessageForwardInfo | undefined;
-        if (data.forwardedFrom && typeof data.forwardedFrom === 'object') {
-          const origId = sanitizeText(data.forwardedFrom.originalMessageId, 80);
-          if (origId) {
-            const origMsg = await supabaseData.getDirectMessageById(origId).catch(() => null);
+          const receiverId = sanitizeText(data.receiverId, 80);
+          const content = sanitizeText(data.content, 2000);
+          const safeAttachment = sanitizeWsAttachment(data.attachment);
+          const rawAtt = data.attachment as { kind?: string } | undefined;
+          if (rawAtt && typeof rawAtt === 'object' && rawAtt.kind === 'pinterest_gif' && !safeAttachment) {
+            sendChatError('Đường dẫn Pin Pinterest không hợp lệ hoặc không được hỗ trợ.');
+            return;
+          }
+          if (!receiverId || (!content && !safeAttachment)) {
+            sendChatError('Tin nhắn hoặc tệp đính kèm không được trống.');
+            return;
+          }
+
+          let safeReplyTo: MessageQuote | undefined;
+          const rawReplyId = sanitizeText(data.replyTo?.id, 80);
+          if (rawReplyId) {
+            const quoted = await supabaseData.getDirectMessageById(rawReplyId).catch(() => null);
             if (
-              origMsg &&
-              (origMsg.senderId === activeSender.id || origMsg.receiverId === activeSender.id)
+              quoted &&
+              ((quoted.senderId === activeSender.id && quoted.receiverId === receiverId) ||
+                (quoted.senderId === receiverId && quoted.receiverId === activeSender.id))
             ) {
-              safeForwardedFrom = {
-                originalSenderName: origMsg.senderName,
-                originalMessageId: origMsg.id,
+              safeReplyTo = {
+                id: quoted.id,
+                senderId: quoted.senderId,
+                senderName: quoted.senderName,
+                content: quoted.content.slice(0, 220),
+                ...(quoted.attachment
+                  ? {
+                      attachmentKind: quoted.attachment.kind,
+                      attachmentFileName: quoted.attachment.fileName,
+                    }
+                  : {}),
               };
             }
-          } else {
-            const fallbackName = sanitizeText(data.forwardedFrom.originalSenderName, 80);
-            if (fallbackName) {
-              safeForwardedFrom = { originalSenderName: fallbackName };
+          }
+
+          let safeForwardedFrom: MessageForwardInfo | undefined;
+          if (data.forwardedFrom && typeof data.forwardedFrom === 'object') {
+            const origId = sanitizeText(data.forwardedFrom.originalMessageId, 80);
+            if (origId) {
+              const origMsg = await supabaseData.getDirectMessageById(origId).catch(() => null);
+              if (
+                origMsg &&
+                (origMsg.senderId === activeSender.id || origMsg.receiverId === activeSender.id)
+              ) {
+                safeForwardedFrom = {
+                  originalSenderName: origMsg.senderName,
+                  originalMessageId: origMsg.id,
+                };
+              }
+            } else {
+              const fallbackName = sanitizeText(data.forwardedFrom.originalSenderName, 80);
+              if (fallbackName) {
+                safeForwardedFrom = { originalSenderName: fallbackName };
+              }
             }
           }
-        }
 
-        const created = await supabaseData.sendDirectMessage({
-          sender: activeSender,
-          receiverId,
-          content,
-          attachment: safeAttachment,
-          replyTo: safeReplyTo,
-          forwardedFrom: safeForwardedFrom,
-          clientRequestId,
-        });
-        const streakResult = await recordDmStreakActivity(activeSender.id, receiverId);
-        markDataMutated();
-        this.broadcastChatMessage(created);
-        if (streakResult) {
-          this.sendToUser(activeSender.id, { type: 'dm:streak', streak: streakResult.forSender });
-          if (receiverId !== activeSender.id) {
-            this.sendToUser(receiverId, { type: 'dm:streak', streak: streakResult.forReceiver });
+          const created = await supabaseData.sendDirectMessage({
+            sender: activeSender,
+            receiverId,
+            content,
+            attachment: safeAttachment,
+            replyTo: safeReplyTo,
+            forwardedFrom: safeForwardedFrom,
+            clientRequestId,
+          });
+          const streakResult = await recordDmStreakActivity(activeSender.id, receiverId);
+          markDataMutated();
+          this.broadcastChatMessage(created);
+          if (streakResult) {
+            this.sendToUser(activeSender.id, { type: 'dm:streak', streak: streakResult.forSender });
+            if (receiverId !== activeSender.id) {
+              this.sendToUser(receiverId, { type: 'dm:streak', streak: streakResult.forReceiver });
+            }
           }
-        }
-        if (clientRequestId && ws.readyState === 1) {
-          ws.send(JSON.stringify({ type: 'chat:ack', clientRequestId, message: created }));
+          if (clientRequestId && ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: 'chat:ack', clientRequestId, message: created }));
+          }
+        } catch (err: any) {
+          sendChatError(err?.message || 'Không thể lưu tin nhắn lên Supabase.');
         }
         return;
       }
@@ -472,6 +489,9 @@ export class ChatAndCallHubDO {
     const remaining = this.getActiveUserSockets(ws);
     if (!remaining.has(closedUserId)) {
       const lastSeenAt = new Date().toISOString();
+      if (isSupabaseConfigured()) {
+        this.ctx.waitUntil(supabaseData.touchUserPresence(closedUserId).catch(() => {}));
+      }
       this.broadcastToAll({
         type: 'presence:update',
         userId: closedUserId,

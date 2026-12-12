@@ -1,4 +1,4 @@
-import { createApiRouter } from '../server/apiRouter.ts';
+import { createApiRouter, isAllowedOrigin } from '../server/apiRouter.ts';
 import { scheduleSilentRepublishSync } from '../server/republishSync.ts';
 import {
   getRuntimeBinding,
@@ -66,11 +66,38 @@ export default {
 
     const url = new URL(request.url);
 
-    if (
-      url.pathname === '/ws/chat' &&
-      request.headers.get('upgrade')?.toLowerCase() === 'websocket' &&
-      env.CHAT_CALL_HUB
-    ) {
+    if (url.pathname === '/ws/chat') {
+      if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+        return new Response(
+          JSON.stringify({ error: 'Yêu cầu kết nối WebSocket (Upgrade: websocket).' }),
+          {
+            status: 426,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              Upgrade: 'websocket',
+            },
+          }
+        );
+      }
+      const origin = request.headers.get('origin');
+      if (origin && !isAllowedOrigin(origin, request.url)) {
+        return new Response(
+          JSON.stringify({ error: 'Origin không được phép kết nối WebSocket.' }),
+          {
+            status: 403,
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          }
+        );
+      }
+      if (!env.CHAT_CALL_HUB) {
+        return new Response(
+          JSON.stringify({ error: 'Durable Object CHAT_CALL_HUB chưa được cấu hình.' }),
+          {
+            status: 503,
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          }
+        );
+      }
       const stub = env.CHAT_CALL_HUB.get(env.CHAT_CALL_HUB.idFromName('to3-connect-global-hub'));
       return stub.fetch(request);
     }

@@ -163,9 +163,18 @@ function isSafeImageUrl(url: string): boolean {
   }
 }
 
-function isAllowedOrigin(origin: string): boolean {
+export function isAllowedOrigin(origin: string, requestUrl?: string): boolean {
   try {
     const parsed = new URL(origin);
+    if (requestUrl) {
+      try {
+        if (new URL(requestUrl).origin === parsed.origin) {
+          return true;
+        }
+      } catch {
+        // ignore malformed requestUrl
+      }
+    }
     if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
       return true;
     }
@@ -178,7 +187,7 @@ function isAllowedOrigin(origin: string): boolean {
     const extraAllowed = getRuntimeEnv('ALLOWED_ORIGINS')
       .split(',')
       .map((s) => s.trim())
-      .filter(Boolean);
+      .filter((s) => Boolean(s) && s !== '*');
     const configuredUrls = [
       getRuntimeEnv('APP_URL'),
       getRuntimeEnv('CF_PAGES_URL'),
@@ -522,7 +531,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): Hono<AppEnv> {
     }
 
     const origin = c.req.header('origin');
-    const allowedOrigin = origin && isAllowedOrigin(origin) ? origin : null;
+    const allowedOrigin = origin && isAllowedOrigin(origin, c.req.url) ? origin : null;
 
     if (c.req.method === 'OPTIONS') {
       if (allowedOrigin) {
@@ -4165,7 +4174,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): Hono<AppEnv> {
       'X-Accel-Buffering': 'no',
       'X-Content-Type-Options': 'nosniff',
     };
-    if (origin && isAllowedOrigin(origin)) {
+    if (origin && isAllowedOrigin(origin, c.req.url)) {
       headers['Access-Control-Allow-Origin'] = origin;
       headers['Vary'] = 'Origin';
     }

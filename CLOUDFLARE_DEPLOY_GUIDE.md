@@ -44,13 +44,17 @@ Tài liệu này hướng dẫn từng bước triển khai **TỔ 3 CONNECT** l
    npx wrangler secret put ALLOWED_ORIGINS
    npx wrangler secret put ADMIN_PASSCODE
    ```
-3. Triển khai Worker:
+3. Kiểm tra bundle Worker trước khi deploy:
    ```bash
-   npx wrangler deploy
+   npm run cf:worker:check
+   ```
+4. Triển khai Worker:
+   ```bash
+   npm run cf:deploy:worker
    ```
    Sau khi deploy, ghi lại URL của Worker, ví dụ:
    `https://to3-connect-api.<ten-tai-khoan>.workers.dev`
-4. Kiểm tra nhanh API Worker:
+5. Kiểm tra nhanh API Worker:
    - Mở `https://to3-connect-api.<ten-tai-khoan>.workers.dev/api/health` -> phải trả về `"ok": true`, `"runtime": "cloudflare-workers"`, `"storageMode": "supabase"`.
 
 ---
@@ -61,6 +65,7 @@ Tài liệu này hướng dẫn từng bước triển khai **TỔ 3 CONNECT** l
    - **Framework preset**: `Vite` (hoặc None)
    - **Build command**: `npm run build`
    - **Build output directory**: `dist`
+   *(Hoặc triển khai trực tiếp từ CLI qua `npm run cf:deploy:pages`.)*
 3. Cấu hình **Environment variables** trên Cloudflare Pages (cho cả Production & Preview):
    - `VITE_API_BASE_URL` = URL Cloudflare Worker vừa tạo (VD: `https://to3-connect-api.<ten-tai-khoan>.workers.dev`). *(Để trống nếu gắn Custom Domain chung qua Cloudflare Workers Routes).*
    - `VITE_SUPABASE_URL` = URL dự án Supabase.

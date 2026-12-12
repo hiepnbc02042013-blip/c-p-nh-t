@@ -223,6 +223,16 @@ export function MessagesPage({
   const skipNextAutoScrollRef = useRef(false);
   const selectedPeerIdRef = useRef<string | null>(selectedPeerId);
   selectedPeerIdRef.current = selectedPeerId;
+  const pendingWsAcksRef = useRef<
+    Map<
+      string,
+      {
+        resolve: (msg: DirectMessage) => void;
+        reject: (err: Error) => void;
+        timer: ReturnType<typeof setTimeout>;
+      }
+    >
+  >(new Map());
 
   const parsedPinterest = useMemo(
     () => parsePinterestPinUrl(pinterestUrlInput),
@@ -731,14 +741,49 @@ export function MessagesPage({
     };
   }, [user, selectedPeerId]);
 
-  // Shared single /ws/chat subscription for local Node mode (no duplicate WebSocket connections)
+  // Shared single /ws/chat subscription (no duplicate WebSocket connections)
   useEffect(() => {
     if (!user) return;
     const unsubscribe = subscribeChatSocket((evt) => {
       if (evt.type === 'chat:message' && evt.message) {
         reconcileIncomingMessage(evt.message);
+        if (evt.message.senderId === user.id && evt.message.clientRequestId) {
+          const pending = pendingWsAcksRef.current.get(evt.message.clientRequestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            pendingWsAcksRef.current.delete(evt.message.clientRequestId);
+            pending.resolve(evt.message);
+          }
+        }
       } else if (evt.type === 'chat:ack' && evt.message) {
         reconcileIncomingMessage(evt.message);
+        if (evt.clientRequestId) {
+          const pending = pendingWsAcksRef.current.get(evt.clientRequestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            pendingWsAcksRef.current.delete(evt.clientRequestId);
+            pending.resolve(evt.message);
+          }
+        }
+      } else if (evt.type === 'chat:error') {
+        const errMsg = evt.error || 'Không thể lưu tin nhắn.';
+        if (evt.clientRequestId) {
+          const pending = pendingWsAcksRef.current.get(evt.clientRequestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            pendingWsAcksRef.current.delete(evt.clientRequestId);
+            pending.reject(new Error(errMsg));
+            return;
+          }
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.clientRequestId === evt.clientRequestId ? { ...m, clientStatus: 'failed' } : m
+            )
+          );
+        }
+        setSendStatus('error');
+        setSendError(errMsg);
+        onToast(errMsg, 'error');
       } else if (evt.type === 'chat:updated' && evt.message) {
         const updated = evt.message;
         setMessages((prev) =>
@@ -781,8 +826,14 @@ export function MessagesPage({
         }
       }
     });
-    return unsubscribe;
-  }, [user, reconcileIncomingMessage, applyStreakUpdate, loadPeers, fetchLatestConversationPage]);
+    return () => {
+      unsubscribe();
+      for (const [, entry] of pendingWsAcksRef.current) {
+        clearTimeout(entry.timer);
+      }
+      pendingWsAcksRef.current.clear();
+    };
+  }, [user, reconcileIncomingMessage, applyStreakUpdate, loadPeers, fetchLatestConversationPage, onToast]);
 
   useEffect(() => {
     if (skipNextAutoScrollRef.current) {
@@ -985,9 +1036,17 @@ export function MessagesPage({
     emitTypingBroadcast(false);
 
     try {
-      const sentOverWs =
-        isChatSocketReady() &&
-        sendChatSocketEvent({
+      let confirmedViaWs = false;
+      if (isChatSocketReady()) {
+        const wsAckPromise = new Promise<DirectMessage>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pendingWsAcksRef.current.delete(params.clientRequestId);
+            reject(new Error('__WS_ACK_TIMEOUT__'));
+          }, 6000);
+          pendingWsAcksRef.current.set(params.clientRequestId, { resolve, reject, timer });
+        });
+
+        const queued = sendChatSocketEvent({
           type: 'chat:send',
           receiverId: selectedPeerId,
           content: params.content,
@@ -997,7 +1056,25 @@ export function MessagesPage({
           clientRequestId: params.clientRequestId,
         });
 
-      if (!sentOverWs) {
+        if (queued) {
+          try {
+            await wsAckPromise;
+            confirmedViaWs = true;
+          } catch (wsErr: any) {
+            if (wsErr?.message !== '__WS_ACK_TIMEOUT__') {
+              throw wsErr;
+            }
+          }
+        } else {
+          const pending = pendingWsAcksRef.current.get(params.clientRequestId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            pendingWsAcksRef.current.delete(params.clientRequestId);
+          }
+        }
+      }
+
+      if (!confirmedViaWs) {
         const created = await apiPost<DirectMessage & { streakUpdate?: DmStreakSummary }>(
           '/api/messages',
           {

@@ -11,7 +11,7 @@ export type ChatSocketEvent =
   | { type: 'chat:updated'; message: DirectMessage }
   | { type: 'chat:ack'; clientRequestId: string; message: DirectMessage }
   | { type: 'chat:seen'; seenByUserId: string; peerId: string; seenAt: string; updatedIds: string[] }
-  | { type: 'chat:error'; error: string }
+  | { type: 'chat:error'; clientRequestId?: string; error: string }
   | { type: 'dm:streak'; streak: DmStreakSummary }
   | { type: 'call:invite'; call: VoiceCallSession }
   | { type: 'call:status'; call: VoiceCallSession }

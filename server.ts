@@ -237,156 +237,184 @@ async function startServer() {
         }
 
         if (data.type === 'chat:send' && authedUserId) {
+          const clientRequestId = sanitizeClientRequestId(data.clientRequestId);
+          const sendChatError = (errorMsg: string) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'chat:error',
+                  ...(clientRequestId ? { clientRequestId } : {}),
+                  error: errorMsg,
+                })
+              );
+            }
+          };
+
           const now = Date.now();
           const bucket = wsMessageRate.get(authedUserId);
           if (!bucket || bucket.resetAt <= now) {
             wsMessageRate.set(authedUserId, { count: 1, resetAt: now + 30_000 });
           } else if (bucket.count >= 30) {
-            ws.send(
-              JSON.stringify({
-                type: 'chat:error',
-                error: 'Bạn gửi tin nhắn quá nhanh. Vui lòng chờ vài giây.',
-              })
-            );
+            sendChatError('Bạn gửi tin nhắn quá nhanh. Vui lòng chờ vài giây.');
             return;
           } else {
             bucket.count += 1;
           }
 
-          const local = getLocalFallbackBackend();
-          const localSender =
-            !isSupabaseConfigured() && local
-              ? local.getState().users.find((u) => u.id === authedUserId)
-              : null;
-          const activeSender = isSupabaseConfigured()
-            ? await supabaseData.getAuthUserById(authedUserId)
-            : localSender;
-          if (!activeSender || activeSender.locked) return;
-
-          const receiverId = sanitizeText(data.receiverId, 80);
-          const content = sanitizeText(data.content, 2000);
-          const safeAttachment = sanitizeWsAttachment(data.attachment);
-          const clientRequestId = sanitizeClientRequestId(data.clientRequestId);
-          if (!receiverId || (!content && !safeAttachment)) return;
-
-          let safeReplyTo: MessageQuote | undefined;
-          const rawReplyId = sanitizeText(data.replyTo?.id, 80);
-          if (rawReplyId) {
-            const quoted = isSupabaseConfigured()
-              ? await supabaseData.getDirectMessageById(rawReplyId).catch(() => null)
-              : local?.getState().directMessages.find((m) => m.id === rawReplyId) || null;
-            if (
-              quoted &&
-              ((quoted.senderId === activeSender.id && quoted.receiverId === receiverId) ||
-                (quoted.senderId === receiverId && quoted.receiverId === activeSender.id))
-            ) {
-              safeReplyTo = {
-                id: quoted.id,
-                senderId: quoted.senderId,
-                senderName: quoted.senderName,
-                content: quoted.content.slice(0, 220),
-                ...(quoted.attachment
-                  ? {
-                      attachmentKind: quoted.attachment.kind,
-                      attachmentFileName: quoted.attachment.fileName,
-                    }
-                  : {}),
-              };
+          try {
+            const local = getLocalFallbackBackend();
+            const localSender =
+              !isSupabaseConfigured() && local
+                ? local.getState().users.find((u) => u.id === authedUserId)
+                : null;
+            const activeSender = isSupabaseConfigured()
+              ? await supabaseData.getAuthUserById(authedUserId)
+              : localSender;
+            if (!activeSender || activeSender.locked) {
+              sendChatError('Tài khoản không hợp lệ hoặc đã bị khóa.');
+              return;
             }
-          }
 
-          let safeForwardedFrom: MessageForwardInfo | undefined;
-          if (data.forwardedFrom && typeof data.forwardedFrom === 'object') {
-            const origId = sanitizeText(data.forwardedFrom.originalMessageId, 80);
-            if (origId) {
-              const origMsg = isSupabaseConfigured()
-                ? await supabaseData.getDirectMessageById(origId).catch(() => null)
-                : local?.getState().directMessages.find((m) => m.id === origId) || null;
+            const receiverId = sanitizeText(data.receiverId, 80);
+            const content = sanitizeText(data.content, 2000);
+            const safeAttachment = sanitizeWsAttachment(data.attachment);
+            const rawAtt = data.attachment as { kind?: string } | undefined;
+            if (rawAtt && typeof rawAtt === 'object' && rawAtt.kind === 'pinterest_gif' && !safeAttachment) {
+              sendChatError('Đường dẫn Pin Pinterest không hợp lệ hoặc không được hỗ trợ.');
+              return;
+            }
+            if (!receiverId || (!content && !safeAttachment)) {
+              sendChatError('Tin nhắn hoặc tệp đính kèm không được trống.');
+              return;
+            }
+
+            let safeReplyTo: MessageQuote | undefined;
+            const rawReplyId = sanitizeText(data.replyTo?.id, 80);
+            if (rawReplyId) {
+              const quoted = isSupabaseConfigured()
+                ? await supabaseData.getDirectMessageById(rawReplyId).catch(() => null)
+                : local?.getState().directMessages.find((m) => m.id === rawReplyId) || null;
               if (
-                origMsg &&
-                (origMsg.senderId === activeSender.id || origMsg.receiverId === activeSender.id)
+                quoted &&
+                ((quoted.senderId === activeSender.id && quoted.receiverId === receiverId) ||
+                  (quoted.senderId === receiverId && quoted.receiverId === activeSender.id))
               ) {
-                safeForwardedFrom = {
-                  originalSenderName: origMsg.senderName,
-                  originalMessageId: origMsg.id,
+                safeReplyTo = {
+                  id: quoted.id,
+                  senderId: quoted.senderId,
+                  senderName: quoted.senderName,
+                  content: quoted.content.slice(0, 220),
+                  ...(quoted.attachment
+                    ? {
+                        attachmentKind: quoted.attachment.kind,
+                        attachmentFileName: quoted.attachment.fileName,
+                      }
+                    : {}),
                 };
               }
-            } else {
-              const fallbackName = sanitizeText(data.forwardedFrom.originalSenderName, 80);
-              if (fallbackName) {
-                safeForwardedFrom = { originalSenderName: fallbackName };
+            }
+
+            let safeForwardedFrom: MessageForwardInfo | undefined;
+            if (data.forwardedFrom && typeof data.forwardedFrom === 'object') {
+              const origId = sanitizeText(data.forwardedFrom.originalMessageId, 80);
+              if (origId) {
+                const origMsg = isSupabaseConfigured()
+                  ? await supabaseData.getDirectMessageById(origId).catch(() => null)
+                  : local?.getState().directMessages.find((m) => m.id === origId) || null;
+                if (
+                  origMsg &&
+                  (origMsg.senderId === activeSender.id || origMsg.receiverId === activeSender.id)
+                ) {
+                  safeForwardedFrom = {
+                    originalSenderName: origMsg.senderName,
+                    originalMessageId: origMsg.id,
+                  };
+                }
+              } else {
+                const fallbackName = sanitizeText(data.forwardedFrom.originalSenderName, 80);
+                if (fallbackName) {
+                  safeForwardedFrom = { originalSenderName: fallbackName };
+                }
               }
             }
-          }
 
-          if (isSupabaseConfigured()) {
-            const created = await supabaseData.sendDirectMessage({
-              sender: activeSender,
-              receiverId,
-              content,
-              attachment: safeAttachment,
-              replyTo: safeReplyTo,
-              forwardedFrom: safeForwardedFrom,
-              clientRequestId,
+            if (isSupabaseConfigured()) {
+              const created = await supabaseData.sendDirectMessage({
+                sender: activeSender,
+                receiverId,
+                content,
+                attachment: safeAttachment,
+                replyTo: safeReplyTo,
+                forwardedFrom: safeForwardedFrom,
+                clientRequestId,
+              });
+              const streakResult = await recordDmStreakActivity(activeSender.id, receiverId);
+              markDataMutated();
+              broadcastChatMessage(created);
+              if (streakResult) {
+                sendToUser(activeSender.id, { type: 'dm:streak', streak: streakResult.forSender });
+                if (receiverId !== activeSender.id) {
+                  sendToUser(receiverId, { type: 'dm:streak', streak: streakResult.forReceiver });
+                }
+              }
+              if (clientRequestId && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'chat:ack', clientRequestId, message: created }));
+              }
+              return;
+            }
+
+            if (!local) {
+              sendChatError('Hệ thống lưu trữ cục bộ chưa sẵn sàng.');
+              return;
+            }
+            const receiver = local.getState().users.find((u) => u.id === receiverId && !u.locked);
+            if (!receiver) {
+              sendChatError('Người nhận không tồn tại hoặc tài khoản đã bị khóa.');
+              return;
+            }
+            const created = await local.mutate((draft) => {
+              if (clientRequestId) {
+                draft.clientRequests = draft.clientRequests || {};
+                const reqKey = `${activeSender.id}:dm:${clientRequestId}`;
+                const existingId = draft.clientRequests[reqKey];
+                if (existingId) {
+                  const found = draft.directMessages.find((m) => m.id === existingId);
+                  if (found) return found;
+                }
+              }
+              const msg: DirectMessage = {
+                id: `msg-${randomHex(4)}`,
+                senderId: activeSender.id,
+                senderName: activeSender.name,
+                senderSystemRole: activeSender.role,
+                receiverId: receiver.id,
+                content,
+                attachment: safeAttachment,
+                replyTo: safeReplyTo,
+                forwardedFrom: safeForwardedFrom,
+                createdAt: new Date().toISOString(),
+              };
+              draft.directMessages.push(msg);
+              if (clientRequestId) {
+                draft.clientRequests = draft.clientRequests || {};
+                draft.clientRequests[`${activeSender.id}:dm:${clientRequestId}`] = msg.id;
+              }
+              return msg;
             });
-            const streakResult = await recordDmStreakActivity(activeSender.id, receiverId);
+            const streakResult = await recordDmStreakActivity(activeSender.id, receiver.id);
             markDataMutated();
             broadcastChatMessage(created);
             if (streakResult) {
               sendToUser(activeSender.id, { type: 'dm:streak', streak: streakResult.forSender });
-              if (receiverId !== activeSender.id) {
-                sendToUser(receiverId, { type: 'dm:streak', streak: streakResult.forReceiver });
+              if (receiver.id !== activeSender.id) {
+                sendToUser(receiver.id, { type: 'dm:streak', streak: streakResult.forReceiver });
               }
             }
             if (clientRequestId && ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: 'chat:ack', clientRequestId, message: created }));
             }
-            return;
-          }
-
-          if (!local) return;
-          const receiver = local.getState().users.find((u) => u.id === receiverId && !u.locked);
-          if (!receiver) return;
-          const created = await local.mutate((draft) => {
-            if (clientRequestId) {
-              draft.clientRequests = draft.clientRequests || {};
-              const reqKey = `${activeSender.id}:dm:${clientRequestId}`;
-              const existingId = draft.clientRequests[reqKey];
-              if (existingId) {
-                const found = draft.directMessages.find((m) => m.id === existingId);
-                if (found) return found;
-              }
-            }
-            const msg: DirectMessage = {
-              id: `msg-${randomHex(4)}`,
-              senderId: activeSender.id,
-              senderName: activeSender.name,
-              senderSystemRole: activeSender.role,
-              receiverId: receiver.id,
-              content,
-              attachment: safeAttachment,
-              replyTo: safeReplyTo,
-              forwardedFrom: safeForwardedFrom,
-              createdAt: new Date().toISOString(),
-            };
-            draft.directMessages.push(msg);
-            if (clientRequestId) {
-              draft.clientRequests = draft.clientRequests || {};
-              draft.clientRequests[`${activeSender.id}:dm:${clientRequestId}`] = msg.id;
-            }
-            return msg;
-          });
-          const streakResult = await recordDmStreakActivity(activeSender.id, receiver.id);
-          markDataMutated();
-          broadcastChatMessage(created);
-          if (streakResult) {
-            sendToUser(activeSender.id, { type: 'dm:streak', streak: streakResult.forSender });
-            if (receiver.id !== activeSender.id) {
-              sendToUser(receiver.id, { type: 'dm:streak', streak: streakResult.forReceiver });
-            }
-          }
-          if (clientRequestId && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'chat:ack', clientRequestId, message: created }));
+          } catch (err: any) {
+            sendChatError(err?.message || 'Không thể lưu tin nhắn.');
           }
           return;
         }
@@ -450,7 +478,9 @@ async function startServer() {
           userSockets.delete(closedUserId);
           const lastSeenAt = new Date().toISOString();
           const local = getLocalFallbackBackend();
-          if (!isSupabaseConfigured() && local) {
+          if (isSupabaseConfigured()) {
+            void supabaseData.touchUserPresence(closedUserId).catch(() => {});
+          } else if (local) {
             void local.mutate((draft) => {
               const target = draft.users.find((u) => u.id === closedUserId);
               if (target) target.lastSeenAt = lastSeenAt;

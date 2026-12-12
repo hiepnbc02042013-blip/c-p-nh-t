@@ -15,6 +15,11 @@
     "restore:supabase": "node scripts/restore-supabase.mjs",
     "migrate:safe": "node scripts/run-supabase-migration.mjs",
     "verify:republish": "node scripts/verify-post-republish.mjs",
+    "cf:worker:check": "esbuild cloudflare/worker.ts --bundle --platform=neutral --main-fields=browser,module,main --format=esm --conditions=workerd --outfile=.worker-bundle-check.mjs && rm -f .worker-bundle-check.mjs",
+    "cf:dev": "npx --yes wrangler dev",
+    "cf:deploy:worker": "npx --yes wrangler deploy",
+    "cf:deploy:pages": "npm run build && npx --yes wrangler pages deploy dist",
+    "cf:deploy": "npm run lint && npm run cf:worker:check && npm run cf:deploy:worker && npm run cf:deploy:pages",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

@@ -532,30 +532,36 @@ export async function migrateNodeLocalStoreToSupabase(
   if (Array.isArray(localState.dmStreaks) && localState.dmStreaks.length > 0) {
     const { data: existingStreaks } = await admin
       .from('dm_streaks')
-      .select('pair_key')
-      .returns<Array<{ pair_key: string }>>();
-    const streakKeys = new Set((existingStreaks || []).map((s) => s.pair_key));
+      .select('user_a, user_b')
+      .returns<Array<{ user_a: string; user_b: string }>>();
+    const streakKeys = new Set((existingStreaks || []).map((s) => `${s.user_a}:${s.user_b}`));
     for (const s of localState.dmStreaks) {
       const userA = userIdMap.get(s.userA);
       const userB = userIdMap.get(s.userB);
-      if (!userA || !userB) continue;
+      if (!userA || !userB || userA === userB) continue;
       const [orderedA, orderedB] = userA < userB ? [userA, userB] : [userB, userA];
       const pairKey = `${orderedA}:${orderedB}`;
       if (!streakKeys.has(pairKey)) {
-        await admin.from('dm_streaks').insert({
-          pair_key: pairKey,
-          user_a: orderedA,
-          user_b: orderedB,
-          current_streak: s.currentStreak,
-          longest_streak: s.longestStreak,
-          last_completed_date: s.lastCompletedDate || null,
-          active_date: s.activeDate || null,
-          user_a_messaged_today:
-            userA === orderedA ? s.userAMessagedToday : s.userBMessagedToday,
-          user_b_messaged_today:
-            userA === orderedA ? s.userBMessagedToday : s.userAMessagedToday,
-          updated_at: s.updatedAt,
-        });
+        const activeDate =
+          s.activeDate ||
+          s.lastCompletedDate ||
+          (s.updatedAt ? s.updatedAt.slice(0, 10) : new Date().toISOString().slice(0, 10));
+        await admin.from('dm_streaks').upsert(
+          {
+            user_a: orderedA,
+            user_b: orderedB,
+            current_streak: s.currentStreak,
+            longest_streak: s.longestStreak,
+            last_completed_date: s.lastCompletedDate || null,
+            active_date: activeDate,
+            user_a_messaged_today:
+              userA === orderedA ? s.userAMessagedToday : s.userBMessagedToday,
+            user_b_messaged_today:
+              userA === orderedA ? s.userBMessagedToday : s.userAMessagedToday,
+            updated_at: s.updatedAt || new Date().toISOString(),
+          },
+          { onConflict: 'user_a,user_b', ignoreDuplicates: true }
+        );
         streakKeys.add(pairKey);
       }
     }
