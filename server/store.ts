@@ -13,6 +13,7 @@ import type {
   UserPreferences,
   UserRole,
 } from '../src/types.ts';
+import type { StoredDmStreak } from './dmStreakService.ts';
 
 export interface StoredUser {
   id: string;
@@ -39,6 +40,7 @@ export interface StoreSchema {
   documents: StudyDocument[];
   gallery: GalleryItem[];
   directMessages: DirectMessage[];
+  dmStreaks?: StoredDmStreak[];
   auditLogs: AuditLogEntry[];
   drafts?: Record<string, Record<string, { payload: unknown; updatedAt: string }>>;
   clientRequests?: Record<string, string>;
@@ -47,12 +49,17 @@ export interface StoreSchema {
 const IS_SERVERLESS_RUNTIME = Boolean(
   process.env.AWS_LAMBDA_FUNCTION_NAME ||
     process.env.LAMBDA_TASK_ROOT ||
-    process.env.NETLIFY === 'true'
+    process.env.NETLIFY === 'true' ||
+    process.env.CLOUDFLARE_WORKER ||
+    typeof (globalThis as { WebSocketPair?: unknown }).WebSocketPair !== 'undefined'
 );
 
-export const DATA_DIR = path.resolve(process.cwd(), 'data');
+export const DATA_DIR = process.env.TO3_DATA_DIR
+  ? path.resolve(process.env.TO3_DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
+const STORE_BAK_PATH = path.join(DATA_DIR, 'store.bak.json');
 
 function ensureDirs() {
   if (IS_SERVERLESS_RUNTIME) return;
@@ -182,6 +189,7 @@ function createInitialData(): StoreSchema {
     documents: [],
     gallery: [],
     directMessages: [],
+    dmStreaks: [],
     auditLogs: [],
     drafts: {},
     clientRequests: {},
@@ -189,12 +197,11 @@ function createInitialData(): StoreSchema {
 }
 
 class StoreManager {
-  private data: StoreSchema;
+  private data: StoreSchema = createInitialData();
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor() {
     if (IS_SERVERLESS_RUNTIME) {
-      this.data = createInitialData();
       return;
     }
     ensureDirs();
@@ -229,6 +236,7 @@ class StoreManager {
           documents: Array.isArray(parsed.documents) ? parsed.documents : [],
           gallery: Array.isArray(parsed.gallery) ? parsed.gallery : [],
           directMessages: Array.isArray(parsed.directMessages) ? parsed.directMessages : [],
+          dmStreaks: Array.isArray(parsed.dmStreaks) ? parsed.dmStreaks : [],
           auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
           drafts: parsed.drafts && typeof parsed.drafts === 'object' ? parsed.drafts : {},
           clientRequests:
@@ -236,9 +244,55 @@ class StoreManager {
               ? parsed.clientRequests
               : {},
         };
-      } catch {
-        this.data = createInitialData();
-        this.flushSync();
+      } catch (err) {
+        const corruptBackupPath = path.join(DATA_DIR, `store.corrupt.${Date.now()}.json`);
+        try {
+          fs.copyFileSync(STORE_PATH, corruptBackupPath);
+          console.error(
+            `[TO3_STORE] Phát hiện store.json lỗi định dạng, đã sao lưu nguyên trạng sang ${corruptBackupPath}:`,
+            err
+          );
+        } catch (copyErr) {
+          console.error('[TO3_STORE] Không thể sao lưu store.json bị lỗi:', copyErr);
+        }
+
+        let restoredFromBackup = false;
+        if (fs.existsSync(STORE_BAK_PATH)) {
+          try {
+            const bakRaw = fs.readFileSync(STORE_BAK_PATH, 'utf-8');
+            const bakParsed = JSON.parse(bakRaw) as Partial<StoreSchema>;
+            const initial = createInitialData();
+            this.data = {
+              adminCredentialHash: bakParsed.adminCredentialHash ?? null,
+              users: Array.isArray(bakParsed.users) ? bakParsed.users : [],
+              members:
+                Array.isArray(bakParsed.members) && bakParsed.members.length > 0
+                  ? bakParsed.members
+                  : initial.members,
+              announcements: Array.isArray(bakParsed.announcements) ? bakParsed.announcements : [],
+              posts: Array.isArray(bakParsed.posts) ? bakParsed.posts : [],
+              documents: Array.isArray(bakParsed.documents) ? bakParsed.documents : [],
+              gallery: Array.isArray(bakParsed.gallery) ? bakParsed.gallery : [],
+              directMessages: Array.isArray(bakParsed.directMessages) ? bakParsed.directMessages : [],
+              dmStreaks: Array.isArray(bakParsed.dmStreaks) ? bakParsed.dmStreaks : [],
+              auditLogs: Array.isArray(bakParsed.auditLogs) ? bakParsed.auditLogs : [],
+              drafts:
+                bakParsed.drafts && typeof bakParsed.drafts === 'object' ? bakParsed.drafts : {},
+              clientRequests:
+                bakParsed.clientRequests && typeof bakParsed.clientRequests === 'object'
+                  ? bakParsed.clientRequests
+                  : {},
+            };
+            restoredFromBackup = true;
+            this.flushSync();
+          } catch {
+            restoredFromBackup = false;
+          }
+        }
+        if (!restoredFromBackup) {
+          this.data = createInitialData();
+          this.flushSync();
+        }
       }
     } else {
       this.data = createInitialData();
@@ -249,8 +303,19 @@ class StoreManager {
   private flushSync() {
     if (IS_SERVERLESS_RUNTIME) return;
     ensureDirs();
+    const serialized = JSON.stringify(this.data, null, 2);
+    if (fs.existsSync(STORE_PATH)) {
+      try {
+        const currentRaw = fs.readFileSync(STORE_PATH, 'utf-8');
+        JSON.parse(currentRaw);
+        fs.writeFileSync(`${STORE_BAK_PATH}.tmp`, currentRaw, 'utf-8');
+        fs.renameSync(`${STORE_BAK_PATH}.tmp`, STORE_BAK_PATH);
+      } catch {
+        // Skip overwriting backup if existing store file was invalid
+      }
+    }
     const tmpPath = `${STORE_PATH}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(this.data, null, 2), 'utf-8');
+    fs.writeFileSync(tmpPath, serialized, 'utf-8');
     fs.renameSync(tmpPath, STORE_PATH);
   }
 

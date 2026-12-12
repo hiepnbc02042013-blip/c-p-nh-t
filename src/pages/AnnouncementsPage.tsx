@@ -17,7 +17,15 @@ import { RoleBadge } from '../components/BrandMark';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { SaveStatusBadge } from '../components/SaveStatusBadge';
 import { generateClientRequestId, useServerDraft } from '../hooks/useAutoSave';
-import { apiDelete, apiPatch, apiPost, formatViDateTime, isNetworkFailure } from '../lib/api';
+import {
+  apiDelete,
+  apiPatch,
+  apiPost,
+  formatViDateTime,
+  isConflictHttpError,
+  isNetworkFailure,
+} from '../lib/api';
+import { enqueueOfflineOperation } from '../lib/offlineQueue';
 import type { Announcement, AnnouncementCategory, AuthUser, SaveStatus } from '../types';
 
 interface AnnouncementsPageProps {
@@ -139,10 +147,49 @@ export function AnnouncementsPage({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canCreateAnnouncement) {
+    if (!canCreateAnnouncement || !user) {
       onToast('Chỉ Tổ trưởng [LEADER] hoặc Quản trị viên [ADMIN] mới có quyền đăng thông báo.', 'error');
       return;
     }
+
+    const queueOffline = async () => {
+      if (editingItem) {
+        enqueueOfflineOperation(user.id, {
+          type: 'announcement:update',
+          payload: {
+            id: editingItem.id,
+            title,
+            content,
+            category,
+            isPinned,
+            expectedUpdatedAt: editingItem.updatedAt || editingItem.createdAt,
+          },
+        });
+      } else {
+        enqueueOfflineOperation(user.id, {
+          type: 'announcement:create',
+          payload: {
+            title,
+            content,
+            category,
+            isPinned,
+            clientRequestId: annRequestIdRef.current,
+          },
+        });
+      }
+      await annDraft.clearDraft();
+      resetForm(false);
+      onToast(
+        'Mất kết nối Internet. Thông báo đã lưu vào hàng đợi và sẽ tự đồng bộ khi có mạng lại.',
+        'error'
+      );
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      await queueOffline();
+      return;
+    }
+
     setSubmitting(true);
     setSubmitStatus('saving');
     setSubmitError(null);
@@ -153,6 +200,7 @@ export function AnnouncementsPage({
           content,
           category,
           isPinned,
+          expectedUpdatedAt: editingItem.updatedAt || editingItem.createdAt,
         });
         onToast('Đã cập nhật thông báo thành công!', 'success');
       } else {
@@ -170,9 +218,15 @@ export function AnnouncementsPage({
       resetForm(false);
     } catch (err: any) {
       if (isNetworkFailure(err)) {
-        setSubmitStatus('offline');
-        setSubmitError('Mất kết nối Internet.');
-        onToast('Mất kết nối Internet. Nội dung đang soạn vẫn được giữ nguyên.', 'error');
+        await queueOffline();
+      } else if (isConflictHttpError(err)) {
+        setSubmitStatus('error');
+        setSubmitError(err?.message || 'Dữ liệu đã thay đổi ở phiên khác.');
+        onToast(
+          err?.message || 'Thông báo đã được chỉnh sửa ở thiết bị khác — Đang tải lại bản mới nhất.',
+          'error'
+        );
+        await onRefresh();
       } else {
         setSubmitStatus('error');
         setSubmitError(err?.message || 'Không thể lưu – vui lòng thử lại.');

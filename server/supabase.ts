@@ -1,26 +1,26 @@
-import crypto from 'crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import {
+  getRuntimeEnv,
+  isServerlessRuntime,
+  sha256HexSync,
+} from './runtimeEnv.ts';
 
+export { isServerlessRuntime };
+
+let cachedAdminKey = '';
 let cachedAdmin: SupabaseClient | null = null;
+let cachedPublicKey = '';
 let cachedPublic: SupabaseClient | null = null;
 
 export function getSupabaseEnv() {
-  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const url = (getRuntimeEnv('SUPABASE_URL') || getRuntimeEnv('VITE_SUPABASE_URL') || '').trim();
   const anonKey = (
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
+    getRuntimeEnv('SUPABASE_ANON_KEY') ||
+    getRuntimeEnv('VITE_SUPABASE_ANON_KEY') ||
     ''
   ).trim();
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const serviceRoleKey = (getRuntimeEnv('SUPABASE_SERVICE_ROLE_KEY') || '').trim();
   return { url, anonKey, serviceRoleKey };
-}
-
-export function isServerlessRuntime(): boolean {
-  return Boolean(
-    process.env.AWS_LAMBDA_FUNCTION_NAME ||
-      process.env.LAMBDA_TASK_ROOT ||
-      process.env.NETLIFY === 'true'
-  );
 }
 
 export function isSupabaseConfigured(): boolean {
@@ -58,7 +58,9 @@ export function getSupabaseAdmin(): SupabaseClient {
       'Chưa cấu hình đầy đủ SUPABASE_URL và SUPABASE_SERVICE_ROLE_KEY trong biến môi trường.'
     );
   }
-  if (!cachedAdmin) {
+  const cacheKey = `${url}|${serviceRoleKey.slice(-12)}`;
+  if (!cachedAdmin || cachedAdminKey !== cacheKey) {
+    cachedAdminKey = cacheKey;
     cachedAdmin = createClient(url, serviceRoleKey, {
       auth: {
         autoRefreshToken: false,
@@ -79,7 +81,9 @@ export function getSupabasePublic(): SupabaseClient {
       'Chưa cấu hình đầy đủ SUPABASE_URL và SUPABASE_ANON_KEY trong biến môi trường.'
     );
   }
-  if (!cachedPublic) {
+  const cacheKey = `${url}|${anonKey.slice(-12)}`;
+  if (!cachedPublic || cachedPublicKey !== cacheKey) {
+    cachedPublicKey = cacheKey;
     cachedPublic = createClient(url, anonKey, {
       auth: {
         autoRefreshToken: false,
@@ -135,7 +139,7 @@ export function toSupabaseAuthEmail(rawIdentifier: string): {
       .replace(/đ/g, 'd')
       .replace(/[^a-z0-9]/g, '')
       .slice(0, 24) || 'user';
-  const hash = crypto.createHash('sha256').update(lower).digest('hex').slice(0, 8);
+  const hash = sha256HexSync(lower).slice(0, 8);
   return {
     authEmail: `${asciiSlug}.${hash}@users.to3-8c.local`,
     publicEmail: '',

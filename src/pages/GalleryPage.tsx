@@ -14,6 +14,7 @@ import { SafeImage } from '../components/BrandMark';
 import { SaveStatusBadge } from '../components/SaveStatusBadge';
 import { generateClientRequestId, useServerDraft } from '../hooks/useAutoSave';
 import { apiPost, apiUpload, formatViDate, isNetworkFailure } from '../lib/api';
+import { enqueueOfflineOperation } from '../lib/offlineQueue';
 import { optimizeImageFile } from '../utils/imageOptimizer';
 import type { AuthUser, GalleryItem, SaveStatus } from '../types';
 
@@ -117,18 +118,45 @@ export function GalleryPage({
       onToast('Vui lòng tải lên một hình ảnh.', 'error');
       return;
     }
+
+    const galleryPayload = {
+      title,
+      description,
+      eventTag,
+      capturedAt,
+      imageUrl,
+      clientRequestId: galleryRequestIdRef.current,
+    };
+
+    const queueOffline = async () => {
+      enqueueOfflineOperation(user.id, {
+        type: 'gallery:create',
+        payload: galleryPayload,
+      });
+      await galleryDraft.clearDraft();
+      galleryRequestIdRef.current = generateClientRequestId();
+      setTitle('');
+      setDescription('');
+      setImageUrl('');
+      setSaveStatus('offline');
+      setSaveError(null);
+      setShowAdd(false);
+      onToast(
+        'Mất kết nối Internet. Ảnh đã lưu vào hàng đợi và sẽ tự đăng lên thư viện khi có mạng lại.',
+        'error'
+      );
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      await queueOffline();
+      return;
+    }
+
     setSaving(true);
     setSaveStatus('saving');
     setSaveError(null);
     try {
-      await apiPost('/api/gallery', {
-        title,
-        description,
-        eventTag,
-        capturedAt,
-        imageUrl,
-        clientRequestId: galleryRequestIdRef.current,
-      });
+      await apiPost('/api/gallery', galleryPayload);
       await galleryDraft.clearDraft();
       galleryRequestIdRef.current = generateClientRequestId();
       await onRefresh();
@@ -141,9 +169,7 @@ export function GalleryPage({
       onToast('Đã lưu ảnh vào thư viện Tổ 3!', 'success');
     } catch (err: any) {
       if (isNetworkFailure(err)) {
-        setSaveStatus('offline');
-        setSaveError('Mất kết nối Internet.');
-        onToast('Mất kết nối Internet. Thông tin ảnh vẫn được giữ nguyên.', 'error');
+        await queueOffline();
       } else {
         setSaveStatus('error');
         setSaveError(err?.message || 'Không thể lưu – vui lòng thử lại.');

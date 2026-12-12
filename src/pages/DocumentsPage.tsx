@@ -16,7 +16,8 @@ import { RoleBadge } from '../components/BrandMark';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { SaveStatusBadge } from '../components/SaveStatusBadge';
 import { generateClientRequestId, useServerDraft } from '../hooks/useAutoSave';
-import { apiDelete, apiPost, apiUpload, formatViDate, isNetworkFailure } from '../lib/api';
+import { apiDelete, apiPost, apiUpload, apiUrl, formatViDate, isNetworkFailure } from '../lib/api';
+import { enqueueOfflineOperation } from '../lib/offlineQueue';
 import type {
   AuthUser,
   DocumentFormat,
@@ -168,23 +169,53 @@ export function DocumentsPage({
       onRequireAuth();
       return;
     }
+
+    const docPayload = {
+      title,
+      description,
+      subject,
+      format,
+      fileName:
+        fileName ||
+        `${title.replace(/\s+/g, '_')}.${format === 'PDF' ? 'pdf' : format === 'Word' ? 'docx' : 'pptx'}`,
+      fileSize: fileSize || '250 KB',
+      storedFileName: storedFileName || undefined,
+      previewContent: previewContent || description,
+      clientRequestId: docRequestIdRef.current,
+    };
+
+    const queueOffline = async () => {
+      enqueueOfflineOperation(user.id, {
+        type: 'doc:create',
+        payload: docPayload,
+      });
+      await docDraft.clearDraft();
+      docRequestIdRef.current = generateClientRequestId();
+      setTitle('');
+      setDescription('');
+      setFileName('');
+      setFileSize('');
+      setStoredFileName('');
+      setPreviewContent('');
+      setSubmitStatus('offline');
+      setSubmitError(null);
+      setShowUpload(false);
+      onToast(
+        'Mất kết nối Internet. Tài liệu đã lưu vào hàng đợi và sẽ tự đăng khi có mạng lại.',
+        'error'
+      );
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      await queueOffline();
+      return;
+    }
+
     setSubmitting(true);
     setSubmitStatus('saving');
     setSubmitError(null);
     try {
-      await apiPost('/api/documents', {
-        title,
-        description,
-        subject,
-        format,
-        fileName:
-          fileName ||
-          `${title.replace(/\s+/g, '_')}.${format === 'PDF' ? 'pdf' : format === 'Word' ? 'docx' : 'pptx'}`,
-        fileSize: fileSize || '250 KB',
-        storedFileName: storedFileName || undefined,
-        previewContent: previewContent || description,
-        clientRequestId: docRequestIdRef.current,
-      });
+      await apiPost('/api/documents', docPayload);
       await docDraft.clearDraft();
       docRequestIdRef.current = generateClientRequestId();
       await onRefresh();
@@ -200,9 +231,7 @@ export function DocumentsPage({
       onToast('Đã chia sẻ tài liệu học tập thành công!', 'success');
     } catch (err: any) {
       if (isNetworkFailure(err)) {
-        setSubmitStatus('offline');
-        setSubmitError('Mất kết nối Internet.');
-        onToast('Mất kết nối Internet. Nội dung tài liệu vẫn được giữ nguyên.', 'error');
+        await queueOffline();
       } else {
         setSubmitStatus('error');
         setSubmitError(err?.message || 'Không thể lưu – vui lòng thử lại.');
@@ -215,7 +244,7 @@ export function DocumentsPage({
 
   const handleDownload = (doc: StudyDocument) => {
     const a = document.createElement('a');
-    a.href = `/api/documents/${doc.id}/download`;
+    a.href = apiUrl(`/api/documents/${doc.id}/download`);
     a.download = doc.fileName;
     document.body.appendChild(a);
     a.click();

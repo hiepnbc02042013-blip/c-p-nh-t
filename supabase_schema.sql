@@ -154,6 +154,14 @@ CREATE TABLE IF NOT EXISTS public.direct_messages (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.members ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE public.posts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE public.post_comments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE public.documents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE public.gallery ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE public.direct_messages ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE public.profiles ALTER COLUMN updated_at SET DEFAULT NOW();
+ALTER TABLE public.announcements ALTER COLUMN updated_at SET DEFAULT NOW();
 ALTER TABLE public.announcements ADD COLUMN IF NOT EXISTS client_request_id TEXT;
 ALTER TABLE public.posts ADD COLUMN IF NOT EXISTS client_request_id TEXT;
 ALTER TABLE public.post_comments ADD COLUMN IF NOT EXISTS client_request_id TEXT;
@@ -303,6 +311,40 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
+-- Tự động cập nhật updated_at khi bản ghi thay đổi
+CREATE OR REPLACE FUNCTION public.touch_updated_at()
+RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at = NOW();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SET search_path = public;
+
+DO $$
+DECLARE
+  tbl TEXT;
+BEGIN
+  FOR tbl IN
+    SELECT unnest(ARRAY[
+      'profiles',
+      'members',
+      'announcements',
+      'posts',
+      'post_comments',
+      'documents',
+      'gallery',
+      'direct_messages'
+    ])
+  LOOP
+    EXECUTE format('DROP TRIGGER IF EXISTS trg_touch_updated_at_%I ON public.%I', tbl, tbl);
+    EXECUTE format(
+      'CREATE TRIGGER trg_touch_updated_at_%I BEFORE UPDATE ON public.%I FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at()',
+      tbl,
+      tbl
+    );
+  END LOOP;
+END$$;
+
 -- ============================================================================
 -- BẬT ROW LEVEL SECURITY (RLS) CHO TOÀN BỘ BẢNG
 -- ============================================================================
@@ -355,7 +397,18 @@ CREATE POLICY "members_insert_admin" ON public.members
 
 DROP POLICY IF EXISTS "members_update_own_or_admin" ON public.members;
 CREATE POLICY "members_update_own_or_admin" ON public.members
-  FOR UPDATE USING (user_id = auth.uid() OR public.current_app_role() = 'admin');
+  FOR UPDATE USING (
+    (public.is_active_user() AND user_id = auth.uid())
+    OR public.current_app_role() = 'admin'
+  )
+  WITH CHECK (
+    public.current_app_role() = 'admin'
+    OR (
+      public.is_active_user()
+      AND user_id = auth.uid()
+      AND system_role = (SELECT m.system_role FROM public.members m WHERE m.id = id)
+    )
+  );
 
 DROP POLICY IF EXISTS "members_delete_admin" ON public.members;
 CREATE POLICY "members_delete_admin" ON public.members
@@ -399,8 +452,20 @@ CREATE POLICY "posts_insert_active" ON public.posts
 DROP POLICY IF EXISTS "posts_update_own_or_moderator" ON public.posts;
 CREATE POLICY "posts_update_own_or_moderator" ON public.posts
   FOR UPDATE USING (
-    author_id = auth.uid()
+    (public.is_active_user() AND author_id = auth.uid())
     OR public.current_app_role() IN ('leader', 'admin')
+  )
+  WITH CHECK (
+    public.current_app_role() = 'admin'
+    OR (
+      public.current_app_role() = 'leader'
+      AND author_system_role <> 'admin'
+    )
+    OR (
+      public.is_active_user()
+      AND author_id = auth.uid()
+      AND status = (SELECT p.status FROM public.posts p WHERE p.id = id)
+    )
   );
 
 DROP POLICY IF EXISTS "posts_delete_own_or_moderator" ON public.posts;
@@ -455,7 +520,7 @@ CREATE POLICY "gallery_select_all" ON public.gallery FOR SELECT USING (TRUE);
 
 DROP POLICY IF EXISTS "gallery_insert_active" ON public.gallery;
 CREATE POLICY "gallery_insert_active" ON public.gallery
-  FOR INSERT WITH CHECK (public.is_active_user());
+  FOR INSERT WITH CHECK (public.is_active_user() AND author_id = auth.uid());
 
 DROP POLICY IF EXISTS "gallery_delete_leader_admin" ON public.gallery;
 CREATE POLICY "gallery_delete_leader_admin" ON public.gallery
@@ -504,7 +569,7 @@ DO $$
 DECLARE
   t TEXT;
 BEGIN
-  FOR t IN SELECT unnest(ARRAY['profiles', 'members', 'announcements', 'posts', 'post_comments', 'documents', 'gallery', 'direct_messages']) LOOP
+  FOR t IN SELECT unnest(ARRAY['profiles', 'members', 'announcements', 'posts', 'post_comments', 'documents', 'gallery', 'direct_messages', 'voice_calls', 'dm_streaks']) LOOP
     IF NOT EXISTS (
       SELECT 1 FROM pg_publication_tables
       WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = t
@@ -515,6 +580,239 @@ BEGIN
 END$$;
 
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+
+-- ============================================================================
+-- BẢNG CHUỖI TƯƠNG TÁC 1-1 (dm_streaks) & HÀM CẬP NHẬT NGUYÊN TỬ THEO GIỜ VN
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.dm_streaks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_a UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  user_b UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  current_streak INTEGER NOT NULL DEFAULT 0 CHECK (current_streak >= 0),
+  longest_streak INTEGER NOT NULL DEFAULT 0 CHECK (longest_streak >= 0),
+  last_completed_date DATE,
+  active_date DATE NOT NULL DEFAULT ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date),
+  user_a_messaged_today BOOLEAN NOT NULL DEFAULT FALSE,
+  user_b_messaged_today BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK (user_a < user_b),
+  UNIQUE (user_a, user_b)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dm_streaks_users ON public.dm_streaks (user_a, user_b);
+
+ALTER TABLE public.dm_streaks ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "dm_streaks_select_participants" ON public.dm_streaks;
+CREATE POLICY "dm_streaks_select_participants" ON public.dm_streaks
+  FOR SELECT USING (
+    public.is_active_user()
+    AND (user_a = auth.uid() OR user_b = auth.uid())
+  );
+
+-- Chỉ server (service_role) hoặc RPC bảo mật mới cập nhật chuỗi để tránh gian lận từ client
+CREATE OR REPLACE FUNCTION public.record_dm_streak_activity(
+  p_sender_id UUID,
+  p_receiver_id UUID
+)
+RETURNS TABLE (
+  user_a UUID,
+  user_b UUID,
+  current_streak INTEGER,
+  longest_streak INTEGER,
+  last_completed_date DATE,
+  active_date DATE,
+  user_a_messaged_today BOOLEAN,
+  user_b_messaged_today BOOLEAN,
+  updated_at TIMESTAMPTZ,
+  streak_incremented BOOLEAN
+) AS $$
+DECLARE
+  v_user_a UUID;
+  v_user_b UUID;
+  v_today DATE := (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date;
+  v_yesterday DATE := ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date - INTERVAL '1 day')::date;
+  v_row public.dm_streaks%ROWTYPE;
+  v_incremented BOOLEAN := FALSE;
+BEGIN
+  IF p_sender_id IS NULL OR p_receiver_id IS NULL OR p_sender_id = p_receiver_id THEN
+    RETURN;
+  END IF;
+
+  IF p_sender_id < p_receiver_id THEN
+    v_user_a := p_sender_id;
+    v_user_b := p_receiver_id;
+  ELSE
+    v_user_a := p_receiver_id;
+    v_user_b := p_sender_id;
+  END IF;
+
+  INSERT INTO public.dm_streaks (user_a, user_b, active_date)
+  VALUES (v_user_a, v_user_b, v_today)
+  ON CONFLICT (user_a, user_b) DO NOTHING;
+
+  SELECT * INTO v_row
+  FROM public.dm_streaks s
+  WHERE s.user_a = v_user_a AND s.user_b = v_user_b
+  FOR UPDATE;
+
+  IF v_row.active_date IS DISTINCT FROM v_today THEN
+    v_row.active_date := v_today;
+    v_row.user_a_messaged_today := FALSE;
+    v_row.user_b_messaged_today := FALSE;
+  END IF;
+
+  IF v_row.last_completed_date IS NOT NULL
+     AND v_row.last_completed_date < v_yesterday THEN
+    v_row.current_streak := 0;
+  END IF;
+
+  IF p_sender_id = v_user_a THEN
+    v_row.user_a_messaged_today := TRUE;
+  ELSE
+    v_row.user_b_messaged_today := TRUE;
+  END IF;
+
+  IF v_row.user_a_messaged_today
+     AND v_row.user_b_messaged_today
+     AND (v_row.last_completed_date IS NULL OR v_row.last_completed_date <> v_today) THEN
+    IF v_row.last_completed_date = v_yesterday THEN
+      v_row.current_streak := v_row.current_streak + 1;
+    ELSE
+      v_row.current_streak := 1;
+    END IF;
+    v_row.longest_streak := GREATEST(v_row.longest_streak, v_row.current_streak);
+    v_row.last_completed_date := v_today;
+    v_incremented := TRUE;
+  END IF;
+
+  v_row.updated_at := NOW();
+
+  UPDATE public.dm_streaks
+  SET
+    current_streak = v_row.current_streak,
+    longest_streak = v_row.longest_streak,
+    last_completed_date = v_row.last_completed_date,
+    active_date = v_row.active_date,
+    user_a_messaged_today = v_row.user_a_messaged_today,
+    user_b_messaged_today = v_row.user_b_messaged_today,
+    updated_at = v_row.updated_at
+  WHERE id = v_row.id;
+
+  RETURN QUERY
+  SELECT
+    v_row.user_a,
+    v_row.user_b,
+    v_row.current_streak,
+    v_row.longest_streak,
+    v_row.last_completed_date,
+    v_row.active_date,
+    v_row.user_a_messaged_today,
+    v_row.user_b_messaged_today,
+    v_row.updated_at,
+    v_incremented;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+-- ============================================================================
+-- BẢNG CUỘC GỌI THOẠI 1-1 (CHỈ LƯU TRẠNG THÁI SIGNALING, KHÔNG LƯU ÂM THANH)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.voice_calls (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  caller_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  caller_name TEXT NOT NULL,
+  caller_role user_role NOT NULL DEFAULT 'member',
+  caller_avatar_url TEXT,
+  callee_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  callee_name TEXT NOT NULL,
+  callee_role user_role NOT NULL DEFAULT 'member',
+  callee_avatar_url TEXT,
+  status TEXT NOT NULL DEFAULT 'calling' CHECK (status IN ('calling', 'ringing', 'accepted', 'rejected', 'ended', 'missed', 'failed')),
+  end_reason TEXT,
+  ended_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+  answered_at TIMESTAMPTZ,
+  ended_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK (caller_id <> callee_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_voice_calls_participants ON public.voice_calls (caller_id, callee_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_voice_calls_callee_status ON public.voice_calls (callee_id, status, created_at DESC);
+
+ALTER TABLE public.voice_calls ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "voice_calls_select_participants" ON public.voice_calls;
+CREATE POLICY "voice_calls_select_participants" ON public.voice_calls
+  FOR SELECT USING (
+    public.is_active_user()
+    AND (caller_id = auth.uid() OR callee_id = auth.uid())
+  );
+
+DROP POLICY IF EXISTS "voice_calls_insert_caller" ON public.voice_calls;
+CREATE POLICY "voice_calls_insert_caller" ON public.voice_calls
+  FOR INSERT WITH CHECK (
+    public.is_active_user()
+    AND caller_id = auth.uid()
+    AND caller_id <> callee_id
+  );
+
+DROP POLICY IF EXISTS "voice_calls_update_participants" ON public.voice_calls;
+CREATE POLICY "voice_calls_update_participants" ON public.voice_calls
+  FOR UPDATE USING (
+    public.is_active_user()
+    AND (caller_id = auth.uid() OR callee_id = auth.uid())
+  )
+  WITH CHECK (
+    public.is_active_user()
+    AND (caller_id = auth.uid() OR callee_id = auth.uid())
+  );
+
+CREATE TABLE IF NOT EXISTS public.voice_call_signals (
+  seq BIGSERIAL PRIMARY KEY,
+  call_id UUID NOT NULL REFERENCES public.voice_calls(id) ON DELETE CASCADE,
+  sender_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  receiver_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  signal_type TEXT NOT NULL CHECK (
+    signal_type IN ('call:offer', 'call:answer', 'call:ice', 'call:ice-restart', 'call:status')
+  ),
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK (sender_id <> receiver_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_voice_call_signals_lookup
+  ON public.voice_call_signals (call_id, receiver_id, seq ASC);
+
+ALTER TABLE public.voice_call_signals ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "voice_call_signals_select_receiver" ON public.voice_call_signals;
+CREATE POLICY "voice_call_signals_select_receiver" ON public.voice_call_signals
+  FOR SELECT USING (
+    public.is_active_user()
+    AND (receiver_id = auth.uid() OR sender_id = auth.uid())
+    AND EXISTS (
+      SELECT 1 FROM public.voice_calls c
+      WHERE c.id = voice_call_signals.call_id
+        AND (c.caller_id = auth.uid() OR c.callee_id = auth.uid())
+    )
+  );
+
+DROP POLICY IF EXISTS "voice_call_signals_insert_participant" ON public.voice_call_signals;
+CREATE POLICY "voice_call_signals_insert_participant" ON public.voice_call_signals
+  FOR INSERT WITH CHECK (
+    public.is_active_user()
+    AND sender_id = auth.uid()
+    AND EXISTS (
+      SELECT 1 FROM public.voice_calls c
+      WHERE c.id = voice_call_signals.call_id
+        AND c.status IN ('calling', 'ringing', 'accepted')
+        AND (
+          (c.caller_id = auth.uid() AND c.callee_id = voice_call_signals.receiver_id)
+          OR (c.callee_id = auth.uid() AND c.caller_id = voice_call_signals.receiver_id)
+        )
+    )
+  );
 
 -- ============================================================================
 -- STORAGE BUCKET & CHÍNH SÁCH BẢO MẬT TỆP TẢI LÊN (SUPABASE STORAGE)
@@ -550,4 +848,95 @@ CREATE POLICY "private_attachments_auth_insert" ON storage.objects
 DROP POLICY IF EXISTS "private_attachments_owner_delete" ON storage.objects;
 CREATE POLICY "private_attachments_owner_delete" ON storage.objects
   FOR DELETE USING (bucket_id = 'private-attachments' AND owner = auth.uid());
+
+-- ============================================================================
+-- HỆ THỐNG THEO DÕI MIGRATION & ĐỒNG BỘ REPUBLISH (CHỈ ADMIN XEM)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.schema_migrations (
+  version TEXT PRIMARY KEY,
+  filename TEXT NOT NULL,
+  checksum TEXT NOT NULL,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  applied_by TEXT NOT NULL DEFAULT 'system',
+  backup_id TEXT,
+  previous_version TEXT,
+  target_version TEXT,
+  execution_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS public.republish_sync_runs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  previous_version TEXT,
+  target_version TEXT NOT NULL,
+  build_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'checking' CHECK (
+    status IN (
+      'checking',
+      'backing_up',
+      'backup_verified',
+      'updating',
+      'syncing',
+      'completed',
+      'failed'
+    )
+  ),
+  db_status TEXT NOT NULL DEFAULT 'unknown',
+  storage_status TEXT NOT NULL DEFAULT 'unknown',
+  integrity_status TEXT NOT NULL DEFAULT 'pending',
+  backup_id TEXT,
+  tables_backed_up INTEGER NOT NULL DEFAULT 0,
+  total_rows INTEGER NOT NULL DEFAULT 0,
+  files_backed_up INTEGER NOT NULL DEFAULT 0,
+  total_file_bytes BIGINT NOT NULL DEFAULT 0,
+  undiscovered_tables JSONB NOT NULL DEFAULT '[]'::jsonb,
+  undiscovered_buckets JSONB NOT NULL DEFAULT '[]'::jsonb,
+  error_summary TEXT,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  completed_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_republish_sync_runs_started
+  ON public.republish_sync_runs (started_at DESC);
+
+ALTER TABLE public.schema_migrations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.republish_sync_runs ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "schema_migrations_select_admin" ON public.schema_migrations;
+CREATE POLICY "schema_migrations_select_admin" ON public.schema_migrations
+  FOR SELECT USING (public.current_app_role() = 'admin');
+
+DROP POLICY IF EXISTS "republish_sync_runs_select_admin" ON public.republish_sync_runs;
+CREATE POLICY "republish_sync_runs_select_admin" ON public.republish_sync_runs
+  FOR SELECT USING (public.current_app_role() = 'admin');
+
+CREATE OR REPLACE FUNCTION public.list_public_tables_inventory()
+RETURNS TABLE (
+  table_name TEXT,
+  estimated_rows BIGINT,
+  column_names TEXT[]
+) AS $$
+BEGIN
+  IF auth.role() <> 'service_role' AND public.current_app_role() <> 'admin' THEN
+    RAISE EXCEPTION 'Chỉ Quản trị viên hoặc service_role mới được kiểm kê schema.';
+  END IF;
+
+  RETURN QUERY
+  SELECT
+    t.table_name::TEXT,
+    COALESCE(s.n_live_tup, 0)::BIGINT AS estimated_rows,
+    ARRAY(
+      SELECT c.column_name::TEXT
+      FROM information_schema.columns c
+      WHERE c.table_schema = 'public' AND c.table_name = t.table_name
+      ORDER BY c.ordinal_position
+    ) AS column_names
+  FROM information_schema.tables t
+  LEFT JOIN pg_stat_user_tables s
+    ON s.schemaname = 'public' AND s.relname = t.table_name
+  WHERE t.table_schema = 'public'
+    AND t.table_type = 'BASE TABLE'
+  ORDER BY t.table_name;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
 

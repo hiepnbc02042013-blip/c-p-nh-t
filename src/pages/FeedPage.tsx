@@ -20,7 +20,16 @@ import { MemberAvatar, RoleBadge, SafeImage } from '../components/BrandMark';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { SaveStatusBadge } from '../components/SaveStatusBadge';
 import { generateClientRequestId, useServerDraft } from '../hooks/useAutoSave';
-import { apiDelete, apiPatch, apiPost, apiUpload, formatViDateTime } from '../lib/api';
+import {
+  apiDelete,
+  apiPatch,
+  apiPost,
+  apiUpload,
+  formatViDateTime,
+  isConflictHttpError,
+  isNetworkFailure,
+} from '../lib/api';
+import { enqueueOfflineOperation } from '../lib/offlineQueue';
 import { optimizeImageFile } from '../utils/imageOptimizer';
 import type { AuthUser, Post, ReactionType } from '../types';
 
@@ -51,6 +60,7 @@ export function FeedPage({
   const [showAiDraftBox, setShowAiDraftBox] = useState(false);
 
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
+  const [editingPostUpdatedAt, setEditingPostUpdatedAt] = useState<string | undefined>(undefined);
   const [editPostContent, setEditPostContent] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -183,6 +193,33 @@ export function FeedPage({
       return;
     }
     if (content.trim().length < 3) return;
+
+    const queueOffline = async () => {
+      enqueueOfflineOperation(user.id, {
+        type: 'post:create',
+        payload: {
+          content,
+          imageUrl: imageUrl || undefined,
+          imageCaption: imageCaption || undefined,
+          clientRequestId: postRequestIdRef.current,
+        },
+      });
+      postRequestIdRef.current = generateClientRequestId();
+      setContent('');
+      setImageUrl('');
+      setImageCaption('');
+      await composerDraft.clearDraft();
+      onToast(
+        'Mất kết nối Internet. Bài viết đã lưu vào hàng đợi và sẽ tự đăng khi có mạng lại.',
+        'error'
+      );
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      await queueOffline();
+      return;
+    }
+
     setPosting(true);
     try {
       await apiPost('/api/posts', {
@@ -199,7 +236,14 @@ export function FeedPage({
       await onRefresh();
       onToast('Đã đăng bài viết giao lưu thành công!', 'success');
     } catch (err: any) {
-      onToast(err?.message || 'Không thể đăng bài viết. Nội dung bạn nhập vẫn được giữ lại.', 'error');
+      if (isNetworkFailure(err)) {
+        await queueOffline();
+      } else {
+        onToast(
+          err?.message || 'Không thể đăng bài viết. Nội dung bạn nhập vẫn được giữ lại.',
+          'error'
+        );
+      }
     } finally {
       setPosting(false);
     }
@@ -207,17 +251,56 @@ export function FeedPage({
 
   const handleSaveEditPost = async (e: React.FormEvent, postId: string) => {
     e.preventDefault();
-    if (editPostContent.trim().length < 3) return;
-    setSavingEdit(true);
-    try {
-      await apiPatch(`/api/posts/${postId}`, { content: editPostContent });
+    if (!user || editPostContent.trim().length < 3) return;
+
+    const queueOffline = async () => {
+      enqueueOfflineOperation(user.id, {
+        type: 'post:update',
+        payload: {
+          id: postId,
+          content: editPostContent,
+          expectedUpdatedAt: editingPostUpdatedAt,
+        },
+      });
       await editDraft.clearDraft();
       setEditingPostId(null);
+      setEditingPostUpdatedAt(undefined);
+      setEditPostContent('');
+      onToast(
+        'Mất kết nối Internet. Chỉnh sửa bài viết đã lưu vào hàng đợi và sẽ tự đồng bộ khi có mạng lại.',
+        'error'
+      );
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      await queueOffline();
+      return;
+    }
+
+    setSavingEdit(true);
+    try {
+      await apiPatch(`/api/posts/${postId}`, {
+        content: editPostContent,
+        expectedUpdatedAt: editingPostUpdatedAt,
+      });
+      await editDraft.clearDraft();
+      setEditingPostId(null);
+      setEditingPostUpdatedAt(undefined);
       setEditPostContent('');
       await onRefresh();
       onToast('Đã cập nhật bài viết.', 'success');
     } catch (err: any) {
-      onToast(err?.message || 'Không thể cập nhật bài viết.', 'error');
+      if (isNetworkFailure(err)) {
+        await queueOffline();
+      } else if (isConflictHttpError(err)) {
+        onToast(
+          err?.message || 'Bài viết đã được chỉnh sửa ở phiên khác — Đang tải bản mới nhất.',
+          'error'
+        );
+        await onRefresh();
+      } else {
+        onToast(err?.message || 'Không thể cập nhật bài viết.', 'error');
+      }
     } finally {
       setSavingEdit(false);
     }
@@ -268,6 +351,25 @@ export function FeedPage({
     if (!text) return;
     const reqId = commentRequestIdsRef.current[postId] || generateClientRequestId();
     commentRequestIdsRef.current[postId] = reqId;
+
+    const queueOffline = () => {
+      enqueueOfflineOperation(user.id, {
+        type: 'comment:create',
+        payload: { postId, content: text, clientRequestId: reqId },
+      });
+      delete commentRequestIdsRef.current[postId];
+      setCommentInputs((prev) => ({ ...prev, [postId]: '' }));
+      onToast(
+        'Mất kết nối Internet. Bình luận đã lưu vào hàng đợi và sẽ tự gửi khi có mạng lại.',
+        'error'
+      );
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      queueOffline();
+      return;
+    }
+
     try {
       await apiPost(`/api/posts/${postId}/comments`, {
         content: text,
@@ -278,7 +380,11 @@ export function FeedPage({
       await onRefresh();
       onToast('Đã thêm bình luận!', 'success');
     } catch (err: any) {
-      onToast(err?.message || 'Không thể gửi bình luận.', 'error');
+      if (isNetworkFailure(err)) {
+        queueOffline();
+      } else {
+        onToast(err?.message || 'Không thể gửi bình luận.', 'error');
+      }
     }
   };
 
@@ -289,6 +395,31 @@ export function FeedPage({
       return;
     }
     if (!replyText.trim()) return;
+
+    const queueOffline = () => {
+      enqueueOfflineOperation(user.id, {
+        type: 'reply:create',
+        payload: {
+          postId,
+          commentId,
+          content: replyText.trim(),
+          clientRequestId: replyRequestIdRef.current,
+        },
+      });
+      replyRequestIdRef.current = generateClientRequestId();
+      setReplyTarget(null);
+      setReplyText('');
+      onToast(
+        'Mất kết nối Internet. Phản hồi đã lưu vào hàng đợi và sẽ tự gửi khi có mạng lại.',
+        'error'
+      );
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      queueOffline();
+      return;
+    }
+
     try {
       await apiPost(`/api/posts/${postId}/comments/${commentId}/replies`, {
         content: replyText.trim(),
@@ -300,7 +431,11 @@ export function FeedPage({
       await onRefresh();
       onToast('Đã trả lời bình luận!', 'success');
     } catch (err: any) {
-      onToast(err?.message || 'Không thể trả lời bình luận.', 'error');
+      if (isNetworkFailure(err)) {
+        queueOffline();
+      } else {
+        onToast(err?.message || 'Không thể trả lời bình luận.', 'error');
+      }
     }
   };
 
@@ -547,6 +682,7 @@ export function FeedPage({
                             type="button"
                             onClick={() => {
                               setEditingPostId(post.id);
+                              setEditingPostUpdatedAt(post.updatedAt || post.createdAt);
                               setEditPostContent(post.content);
                             }}
                             className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"

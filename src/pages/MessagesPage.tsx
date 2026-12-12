@@ -20,15 +20,21 @@ import {
   ChevronUp,
   Check,
   Film,
+  Phone,
+  Sparkles,
+  ExternalLink,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { MemberAvatar, RoleBadge, SafeImage, SafeVideo } from '../components/BrandMark';
+import { PinterestGifEmbed } from '../components/PinterestGifEmbed';
 import { SaveStatusBadge } from '../components/SaveStatusBadge';
+import { StreakBadge, StreakRiskBanner } from '../components/StreakBadge';
 import { generateClientRequestId, useServerDraft } from '../hooks/useAutoSave';
 import {
   apiGet,
   apiPatch,
   apiPost,
+  apiRefreshDmAttachment,
   apiUpload,
   formatViDate,
   formatViDateTime,
@@ -44,14 +50,21 @@ import {
   sendChatSocketEvent,
   subscribeChatSocket,
 } from '../lib/chatSocket';
+import {
+  enqueueOfflineOperation,
+  getOfflineQueueItems,
+  removeOfflineQueueItem,
+} from '../lib/offlineQueue';
 import { getSupabaseClient } from '../lib/supabase';
 import { extractVideoPoster, optimizeImageForContext } from '../utils/imageOptimizer';
+import { parsePinterestPinUrl } from '../utils/pinterest';
 import {
   DM_REACTION_EMOJIS,
   type AuthUser,
   type ChatAttachment,
   type ChatPeer,
   type DirectMessage,
+  type DmStreakSummary,
   type MessageForwardInfo,
   type MessageQuote,
   type PaginatedMessagesResponse,
@@ -63,6 +76,8 @@ interface MessagesPageProps {
   initialPeerId?: string | null;
   onlineUserIds?: Set<string>;
   lastSeenMap?: Record<string, string>;
+  voiceCallActive?: boolean;
+  onStartVoiceCall?: (peer: ChatPeer) => void;
   onRequireAuth: () => void;
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }
@@ -87,6 +102,7 @@ function formatAttachmentPreviewText(att?: ChatAttachment): string {
   if (!att) return '';
   if (att.kind === 'image') return `[Ảnh] ${att.fileName}`;
   if (att.kind === 'video') return `[Video] ${att.fileName}`;
+  if (att.kind === 'pinterest_gif') return `[GIF Pinterest]`;
   return `[Tệp] ${att.fileName}`;
 }
 
@@ -105,11 +121,52 @@ function buildQuoteFromMessage(msg: DirectMessage): MessageQuote {
   };
 }
 
+function resolveUploadedStoragePath(uploaded?: {
+  storagePath?: string;
+  storedFileName?: string;
+} | null): string | undefined {
+  if (!uploaded) return undefined;
+  if (uploaded.storagePath) return uploaded.storagePath;
+  if (
+    uploaded.storedFileName &&
+    (uploaded.storedFileName.startsWith('uploads:') ||
+      uploaded.storedFileName.startsWith('private-attachments:') ||
+      uploaded.storedFileName.includes('/'))
+  ) {
+    return uploaded.storedFileName;
+  }
+  return undefined;
+}
+
+function getQueuedDmBubbles(user: AuthUser, peerId: string): DirectMessage[] {
+  const result: DirectMessage[] = [];
+  for (const item of getOfflineQueueItems(user.id)) {
+    if (item.type !== 'dm:send' || item.payload.receiverId !== peerId) continue;
+    result.push({
+      id: `optimistic-${item.payload.clientRequestId}`,
+      senderId: user.id,
+      senderName: user.name,
+      senderSystemRole: user.role,
+      receiverId: item.payload.receiverId,
+      content: item.payload.content,
+      attachment: item.payload.attachment,
+      replyTo: item.payload.replyTo,
+      forwardedFrom: item.payload.forwardedFrom,
+      createdAt: item.createdAt,
+      clientStatus: 'failed',
+      clientRequestId: item.payload.clientRequestId,
+    });
+  }
+  return result;
+}
+
 export function MessagesPage({
   user,
   initialPeerId,
   onlineUserIds,
   lastSeenMap,
+  voiceCallActive,
+  onStartVoiceCall,
   onRequireAuth,
   onToast,
 }: MessagesPageProps) {
@@ -136,6 +193,14 @@ export function MessagesPage({
   const [activeReactionMsgId, setActiveReactionMsgId] = useState<string | null>(null);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ url: string; name: string } | null>(null);
+  const [lightboxPinterest, setLightboxPinterest] = useState<{
+    url: string;
+    pinId?: string;
+    embedUrl?: string;
+    title: string;
+  } | null>(null);
+  const [gifPickerOpen, setGifPickerOpen] = useState(false);
+  const [pinterestUrlInput, setPinterestUrlInput] = useState('');
 
   // Forward modal state
   const [forwardingMsg, setForwardingMsg] = useState<DirectMessage | null>(null);
@@ -158,6 +223,30 @@ export function MessagesPage({
   const skipNextAutoScrollRef = useRef(false);
   const selectedPeerIdRef = useRef<string | null>(selectedPeerId);
   selectedPeerIdRef.current = selectedPeerId;
+
+  const parsedPinterest = useMemo(
+    () => parsePinterestPinUrl(pinterestUrlInput),
+    [pinterestUrlInput]
+  );
+
+  const applyStreakUpdate = useCallback(
+    (incomingStreak: DmStreakSummary) => {
+      if (!incomingStreak?.peerId) return;
+      setPeers((prev) =>
+        prev.map((p) => {
+          if (p.id !== incomingStreak.peerId) return p;
+          return { ...p, streak: incomingStreak };
+        })
+      );
+      if (incomingStreak.incrementedNow && incomingStreak.milestoneReached) {
+        onToast(
+          `Chúc mừng! Chuỗi tương tác đạt mốc ${incomingStreak.milestoneReached} ngày liên tiếp!`,
+          'success'
+        );
+      }
+    },
+    [onToast]
+  );
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     endRef.current?.scrollIntoView({ behavior });
@@ -236,14 +325,22 @@ export function MessagesPage({
   const fetchLatestConversationPage = useCallback(
     async (peerId: string, opts?: { silent?: boolean }) => {
       if (!user) return;
+      const queuedOffline = getQueuedDmBubbles(user, peerId);
       const cached = !opts?.silent ? getCachedDmWindow(user.id, peerId) : null;
       if (cached) {
-        setMessages(cached.messages);
+        const cachedReqIds = new Set(cached.messages.map((m) => m.clientRequestId).filter(Boolean));
+        const extraQueued = queuedOffline.filter(
+          (m) => !m.clientRequestId || !cachedReqIds.has(m.clientRequestId)
+        );
+        setMessages([...cached.messages, ...extraQueued]);
         setHasMoreOlder(cached.hasMore);
         setNextCursor(cached.nextCursor);
         setLoadingMessages(false);
         requestAnimationFrame(() => scrollToBottom('auto'));
       } else if (!opts?.silent) {
+        if (queuedOffline.length > 0) {
+          setMessages(queuedOffline);
+        }
         setLoadingMessages(true);
       }
 
@@ -255,15 +352,36 @@ export function MessagesPage({
         const loaded = Array.isArray(res) ? res : res.messages || [];
         const hasMore = Array.isArray(res) ? false : Boolean(res.hasMore);
         const cursor = Array.isArray(res) ? null : res.nextCursor || null;
+        const loadedReqIds = new Set(loaded.map((m) => m.clientRequestId).filter(Boolean));
+
+        // Clean any queued offline DM items that are now confirmed on server
+        for (const qItem of getOfflineQueueItems(user.id)) {
+          if (
+            qItem.type === 'dm:send' &&
+            qItem.payload.receiverId === peerId &&
+            loadedReqIds.has(qItem.payload.clientRequestId)
+          ) {
+            removeOfflineQueueItem(user.id, qItem.id);
+          }
+        }
+
+        const remainingQueued = getQueuedDmBubbles(user, peerId).filter(
+          (m) => !m.clientRequestId || !loadedReqIds.has(m.clientRequestId)
+        );
 
         setMessages((prev) => {
           // Keep any unsent failed/sending optimistic bubbles that haven't settled yet
           const pendingLocal = prev.filter(
             (m) => m.clientStatus === 'sending' || m.clientStatus === 'failed'
           );
-          if (pendingLocal.length === 0) return loaded;
-          const loadedReqIds = new Set(loaded.map((m) => m.clientRequestId).filter(Boolean));
-          const remaining = pendingLocal.filter(
+          const mergedPending = [...pendingLocal];
+          for (const qMsg of remainingQueued) {
+            if (!mergedPending.some((p) => p.clientRequestId && p.clientRequestId === qMsg.clientRequestId)) {
+              mergedPending.push(qMsg);
+            }
+          }
+          if (mergedPending.length === 0) return loaded;
+          const remaining = mergedPending.filter(
             (m) => !m.clientRequestId || !loadedReqIds.has(m.clientRequestId)
           );
           return [...loaded, ...remaining];
@@ -281,13 +399,15 @@ export function MessagesPage({
         if (!cached && !opts?.silent) {
           requestAnimationFrame(() => scrollToBottom('auto'));
         }
-      } catch {
-        // ignore transient errors if cached window is visible
+      } catch (err: any) {
+        if (!cached && !opts?.silent) {
+          onToast(err?.message || 'Không thể tải lịch sử trò chuyện.', 'error');
+        }
       } finally {
         if (!opts?.silent) setLoadingMessages(false);
       }
     },
-    [user, scrollToBottom]
+    [user, scrollToBottom, onToast]
   );
 
   useEffect(() => {
@@ -308,9 +428,43 @@ export function MessagesPage({
         void fetchLatestConversationPage(selectedPeerIdRef.current, { silent: true });
       }
     };
+    const handleQueueFlushed = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ userId?: string; flushedTypes?: string[] }>).detail;
+      if (detail?.userId === user.id && detail.flushedTypes?.includes('dm:send')) {
+        loadPeers();
+        if (selectedPeerIdRef.current) {
+          void fetchLatestConversationPage(selectedPeerIdRef.current, { silent: true });
+        }
+      }
+    };
     window.addEventListener('to3:republish-sync', handleSilentSync);
-    return () => window.removeEventListener('to3:republish-sync', handleSilentSync);
+    window.addEventListener('to3:offline-queue-flushed', handleQueueFlushed);
+    return () => {
+      window.removeEventListener('to3:republish-sync', handleSilentSync);
+      window.removeEventListener('to3:offline-queue-flushed', handleQueueFlushed);
+    };
   }, [user, loadPeers, fetchLatestConversationPage]);
+
+  const refreshExpiredAttachment = useCallback(
+    async (messageId: string): Promise<boolean> => {
+      if (!user || !messageId || messageId.startsWith('optimistic-')) return false;
+      try {
+        const res = await apiRefreshDmAttachment(messageId);
+        const refreshedAttachment = res?.attachment;
+        if (!refreshedAttachment?.url) return false;
+        setMessages((prev) =>
+          prev.map((m) => (m.id === messageId ? { ...m, attachment: refreshedAttachment } : m))
+        );
+        if (selectedPeerIdRef.current) {
+          invalidateDmWindow(user.id, selectedPeerIdRef.current);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [user]
+  );
 
   // Load older page while preserving exact scroll position
   const loadOlderMessages = useCallback(async () => {
@@ -473,6 +627,19 @@ export function MessagesPage({
         );
       };
 
+      const handleStreakRowChanged = (row: any) => {
+        if (!row) return;
+        if (row.user_a !== user.id && row.user_b !== user.id) return;
+        const peerId = row.user_a === user.id ? row.user_b : row.user_a;
+        apiGet<{ streak: DmStreakSummary }>(`/api/messages/${peerId}/streak`)
+          .then((res) => {
+            if (active && res?.streak) {
+              applyStreakUpdate(res.streak);
+            }
+          })
+          .catch(() => {});
+      };
+
       const channel = supabase
         .channel(`dm-user-${user.id}`)
         .on(
@@ -495,6 +662,16 @@ export function MessagesPage({
           { event: 'UPDATE', schema: 'public', table: 'direct_messages', filter: `receiver_id=eq.${user.id}` },
           (payload) => handleIncomingUpdate(payload.new)
         )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'dm_streaks', filter: `user_a=eq.${user.id}` },
+          (payload) => handleStreakRowChanged(payload.new)
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'dm_streaks', filter: `user_b=eq.${user.id}` },
+          (payload) => handleStreakRowChanged(payload.new)
+        )
         .subscribe();
 
       cleanup = () => {
@@ -506,7 +683,7 @@ export function MessagesPage({
       active = false;
       if (cleanup) cleanup();
     };
-  }, [user, reconcileIncomingMessage]);
+  }, [user, reconcileIncomingMessage, applyStreakUpdate]);
 
   // Ephemeral Supabase Broadcast channel for typing indicator (when Supabase configured)
   useEffect(() => {
@@ -595,6 +772,8 @@ export function MessagesPage({
             setPeerTyping(false);
           }
         }
+      } else if (evt.type === 'dm:streak' && evt.streak) {
+        applyStreakUpdate(evt.streak);
       } else if (evt.type === 'ws:reconnected') {
         loadPeers();
         if (selectedPeerIdRef.current) {
@@ -603,7 +782,7 @@ export function MessagesPage({
       }
     });
     return unsubscribe;
-  }, [user, reconcileIncomingMessage, loadPeers, fetchLatestConversationPage]);
+  }, [user, reconcileIncomingMessage, applyStreakUpdate, loadPeers, fetchLatestConversationPage]);
 
   useEffect(() => {
     if (skipNextAutoScrollRef.current) {
@@ -704,8 +883,10 @@ export function MessagesPage({
       if (kind === 'image') {
         const optimized = await optimizeImageForContext(rawFile, 'chat');
         const uploaded = await apiUpload(optimized, 'dm');
+        const storagePath = resolveUploadedStoragePath(uploaded);
         setPendingAttachment({
           url: uploaded.url,
+          ...(storagePath ? { storagePath } : {}),
           fileName: uploaded.originalName,
           fileSize: uploaded.fileSize,
           kind: 'image',
@@ -717,23 +898,30 @@ export function MessagesPage({
           apiUpload(rawFile, 'dm'),
         ]);
         let posterUrl: string | undefined;
+        let posterStoragePath: string | undefined;
         if (posterFile) {
           const uploadedPoster = await apiUpload(posterFile, 'dm').catch(() => null);
           posterUrl = uploadedPoster?.url;
+          posterStoragePath = resolveUploadedStoragePath(uploadedPoster);
         }
+        const storagePath = resolveUploadedStoragePath(uploadedVideo);
         setPendingAttachment({
           url: uploadedVideo.url,
+          ...(storagePath ? { storagePath } : {}),
           fileName: uploadedVideo.originalName,
           fileSize: uploadedVideo.fileSize,
           kind: 'video',
           ...(posterUrl ? { posterUrl } : {}),
+          ...(posterStoragePath ? { posterStoragePath } : {}),
           mimeType: rawFile.type || undefined,
         });
         onToast(`Đã đính kèm video "${uploadedVideo.originalName}"`, 'success');
       } else {
         const uploaded = await apiUpload(rawFile, 'dm');
+        const storagePath = resolveUploadedStoragePath(uploaded);
         setPendingAttachment({
           url: uploaded.url,
+          ...(storagePath ? { storagePath } : {}),
           fileName: uploaded.originalName,
           fileSize: uploaded.fileSize,
           kind: 'document',
@@ -759,13 +947,35 @@ export function MessagesPage({
   }) => {
     if (!user || !selectedPeerId) return;
 
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const queueDmOffline = async () => {
+      enqueueOfflineOperation(user.id, {
+        type: 'dm:send',
+        payload: {
+          receiverId: selectedPeerId,
+          content: params.content,
+          attachment: params.attachment,
+          replyTo: params.replyTo,
+          forwardedFrom: params.forwardedFrom,
+          clientRequestId: params.clientRequestId,
+        },
+      });
       setMessages((prev) =>
         prev.map((m) => (m.id === params.tempId ? { ...m, clientStatus: 'failed' } : m))
       );
+      if (!params.isRetry) {
+        msgRequestIdsRef.current[selectedPeerId] = generateClientRequestId();
+        await dmDraft.clearDraft();
+        setText('');
+        setPendingAttachment(null);
+        setReplyingTo(null);
+      }
       setSendStatus('offline');
       setSendError('Mất kết nối Internet.');
-      onToast('Mất kết nối Internet. Tin nhắn vẫn được giữ để bạn gửi lại.', 'error');
+      onToast('Mất kết nối Internet. Tin nhắn đã lưu vào hàng đợi và sẽ tự gửi khi có mạng lại.', 'error');
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      await queueDmOffline();
       return;
     }
 
@@ -788,17 +998,21 @@ export function MessagesPage({
         });
 
       if (!sentOverWs) {
-        const created = await apiPost<DirectMessage>('/api/messages', {
-          receiverId: selectedPeerId,
-          content: params.content,
-          attachment: params.attachment,
-          replyTo: params.replyTo ? { id: params.replyTo.id } : undefined,
-          forwardedFrom: params.forwardedFrom,
-          clientRequestId: params.clientRequestId,
-        });
+        const created = await apiPost<DirectMessage & { streakUpdate?: DmStreakSummary }>(
+          '/api/messages',
+          {
+            receiverId: selectedPeerId,
+            content: params.content,
+            attachment: params.attachment,
+            replyTo: params.replyTo ? { id: params.replyTo.id } : undefined,
+            forwardedFrom: params.forwardedFrom,
+            clientRequestId: params.clientRequestId,
+          }
+        );
+        const { streakUpdate, ...cleanMsg } = created;
         setMessages((prev) => {
-          const filtered = prev.filter((m) => m.id !== params.tempId && m.id !== created.id);
-          return [...filtered, created];
+          const filtered = prev.filter((m) => m.id !== params.tempId && m.id !== cleanMsg.id);
+          return [...filtered, cleanMsg];
         });
         invalidateDmWindow(user.id, selectedPeerId);
         setPeers((prev) =>
@@ -806,12 +1020,29 @@ export function MessagesPage({
             p.id === selectedPeerId
               ? {
                   ...p,
-                  lastMessage: created.content || formatAttachmentPreviewText(created.attachment),
-                  lastMessageAt: created.createdAt,
+                  lastMessage: cleanMsg.content || formatAttachmentPreviewText(cleanMsg.attachment),
+                  lastMessageAt: cleanMsg.createdAt,
+                  ...(streakUpdate ? { streak: streakUpdate } : {}),
                 }
               : p
           )
         );
+        if (streakUpdate?.incrementedNow && streakUpdate.milestoneReached) {
+          onToast(
+            `Chúc mừng! Chuỗi tương tác đạt mốc ${streakUpdate.milestoneReached} ngày liên tiếp!`,
+            'success'
+          );
+        }
+      }
+
+      // Remove from offline queue if it was previously queued
+      for (const qItem of getOfflineQueueItems(user.id)) {
+        if (
+          qItem.type === 'dm:send' &&
+          qItem.payload.clientRequestId === params.clientRequestId
+        ) {
+          removeOfflineQueueItem(user.id, qItem.id);
+        }
       }
 
       if (!params.isRetry) {
@@ -824,14 +1055,12 @@ export function MessagesPage({
       setSendStatus(null);
       setSendError(null);
     } catch (err: any) {
-      setMessages((prev) =>
-        prev.map((m) => (m.id === params.tempId ? { ...m, clientStatus: 'failed' } : m))
-      );
       if (isNetworkFailure(err)) {
-        setSendStatus('offline');
-        setSendError('Mất kết nối Internet.');
-        onToast('Mất kết nối Internet. Bấm "Thử lại" bên cạnh tin nhắn để gửi lại.', 'error');
+        await queueDmOffline();
       } else {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === params.tempId ? { ...m, clientStatus: 'failed' } : m))
+        );
         setSendStatus('error');
         setSendError(err?.message || 'Không thể gửi tin nhắn.');
         onToast(err?.message || 'Không thể gửi tin nhắn.', 'error');
@@ -1117,9 +1346,12 @@ export function MessagesPage({
                     />
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-sm text-slate-900 dark:text-white truncate">
-                          {peer.name}
-                        </span>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-semibold text-sm text-slate-900 dark:text-white truncate">
+                            {peer.name}
+                          </span>
+                          <StreakBadge streak={peer.streak} compact />
+                        </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           {peer.unreadCount && peer.unreadCount > 0 ? (
                             <span className="px-1.5 py-0.5 rounded-md bg-blue-600 text-white text-[10px] font-bold">
@@ -1165,10 +1397,11 @@ export function MessagesPage({
                     size="sm"
                   />
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white truncate">
                         {activePeer.name}
                       </h2>
+                      <StreakBadge streak={activePeer.streak} />
                       <RoleBadge role={activePeer.systemRole} />
                     </div>
                     <p
@@ -1184,7 +1417,27 @@ export function MessagesPage({
                     </p>
                   </div>
                 </div>
+
+                {onStartVoiceCall && (
+                  <button
+                    type="button"
+                    disabled={Boolean(voiceCallActive)}
+                    onClick={() => onStartVoiceCall(activePeer)}
+                    title={
+                      voiceCallActive
+                        ? 'Bạn đang ở trong một cuộc gọi khác'
+                        : `Gọi thoại cho ${activePeer.name}`
+                    }
+                    aria-label={`Gọi thoại cho ${activePeer.name}`}
+                    className="min-h-[44px] min-w-[44px] px-3 sm:px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+                  >
+                    <Phone className="w-4 h-4 shrink-0" />
+                    <span className="hidden sm:inline">Gọi thoại</span>
+                  </button>
+                )}
               </div>
+
+              <StreakRiskBanner peerName={activePeer.name} streak={activePeer.streak} />
 
               {/* Message Feed */}
               <div
@@ -1331,7 +1584,9 @@ export function MessagesPage({
                                               ? 'Ảnh'
                                               : msg.replyTo.attachmentKind === 'video'
                                                 ? 'Video'
-                                                : 'Tệp'
+                                                : msg.replyTo.attachmentKind === 'pinterest_gif'
+                                                  ? 'GIF Pinterest'
+                                                  : 'Tệp'
                                           }] ${msg.replyTo.attachmentFileName}`
                                         : 'Tin nhắn đính kèm')}
                                   </p>
@@ -1359,6 +1614,7 @@ export function MessagesPage({
                                   <SafeImage
                                     src={msg.attachment.url}
                                     alt={msg.attachment.fileName}
+                                    onErrorRetry={() => refreshExpiredAttachment(msg.id)}
                                     className="rounded-xl max-h-60 object-cover cursor-zoom-in"
                                   />
                                 </button>
@@ -1369,7 +1625,26 @@ export function MessagesPage({
                                   src={msg.attachment.url}
                                   posterUrl={msg.attachment.posterUrl}
                                   title={msg.attachment.fileName}
+                                  onErrorRetry={() => refreshExpiredAttachment(msg.id)}
                                   className="max-w-[260px]"
+                                />
+                              )}
+
+                              {msg.attachment && msg.attachment.kind === 'pinterest_gif' && (
+                                <PinterestGifEmbed
+                                  pinUrl={msg.attachment.url}
+                                  pinId={msg.attachment.pinId}
+                                  embedUrl={msg.attachment.embedUrl}
+                                  isMine={isMine}
+                                  variant="bubble"
+                                  onExpand={() =>
+                                    setLightboxPinterest({
+                                      url: msg.attachment!.url,
+                                      pinId: msg.attachment!.pinId,
+                                      embedUrl: msg.attachment!.embedUrl,
+                                      title: msg.attachment!.fileName || 'Pinterest Meme GIF',
+                                    })
+                                  }
                                 />
                               )}
 
@@ -1628,11 +1903,15 @@ export function MessagesPage({
                           <ImagePlus className="w-4 h-4 text-blue-600 shrink-0" />
                         ) : pendingAttachment.kind === 'video' ? (
                           <Film className="w-4 h-4 text-emerald-600 shrink-0" />
+                        ) : pendingAttachment.kind === 'pinterest_gif' ? (
+                          <Sparkles className="w-4 h-4 text-rose-500 shrink-0" />
                         ) : (
                           <FileText className="w-4 h-4 text-violet-600 shrink-0" />
                         )}
                         <span className="truncate font-medium text-slate-700 dark:text-slate-200">
-                          {pendingAttachment.fileName} ({pendingAttachment.fileSize})
+                          {pendingAttachment.kind === 'pinterest_gif'
+                            ? `Meme GIF Pinterest (Pin #${pendingAttachment.pinId || ''})`
+                            : `${pendingAttachment.fileName} (${pendingAttachment.fileSize})`}
                         </span>
                       </div>
                       <button
@@ -1745,6 +2024,19 @@ export function MessagesPage({
                   aria-label="Gửi tài liệu"
                 >
                   <Paperclip className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowEmojiPicker(false);
+                    setPinterestUrlInput('');
+                    setGifPickerOpen(true);
+                  }}
+                  className="px-2.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:border-rose-400 text-[11px] font-extrabold tracking-wide leading-none flex items-center justify-center shrink-0"
+                  title="Gửi meme GIF từ Pinterest"
+                  aria-label="Gửi meme GIF từ Pinterest"
+                >
+                  GIF
                 </button>
                 <button
                   type="button"
@@ -1912,6 +2204,196 @@ export function MessagesPage({
                   <span>Chuyển tiếp ({forwardTargetIds.length})</span>
                 </button>
               </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Pinterest GIF Picker Modal */}
+      <AnimatePresence>
+        {gifPickerOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pinterest-gif-modal-title"
+            onClick={() => setGifPickerOpen(false)}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 10 }}
+              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[88vh]"
+            >
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <span className="px-2 py-0.5 rounded-md bg-rose-100 dark:bg-rose-950 text-rose-600 dark:text-rose-400 text-[11px] font-extrabold">
+                    GIF
+                  </span>
+                  <h3
+                    id="pinterest-gif-modal-title"
+                    className="font-display text-base font-bold text-slate-900 dark:text-white"
+                  >
+                    Nhúng Meme GIF từ Pinterest
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGifPickerOpen(false)}
+                  className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-white"
+                  aria-label="Đóng cửa sổ chọn GIF"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 overflow-y-auto">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="pinterest-pin-url-input"
+                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300"
+                  >
+                    Dán đường dẫn Pin Pinterest chính thức
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="pinterest-pin-url-input"
+                      type="url"
+                      value={pinterestUrlInput}
+                      onChange={(e) => setPinterestUrlInput(e.target.value)}
+                      placeholder="https://www.pinterest.com/pin/123456789/"
+                      autoFocus
+                      className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+                    />
+                    {pinterestUrlInput && (
+                      <button
+                        type="button"
+                        onClick={() => setPinterestUrlInput('')}
+                        className="px-2.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                      >
+                        Xóa
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Sử dụng trình nhúng chính thức của Pinterest (không thu thập hay tải hàng loạt ảnh).
+                  </p>
+                </div>
+
+                {pinterestUrlInput.trim() && !parsedPinterest.valid && (
+                  <div className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+                    {parsedPinterest.error}
+                  </div>
+                )}
+
+                {parsedPinterest.valid && (
+                  <div className="flex flex-col items-center gap-2 pt-1">
+                    <p className="text-xs font-semibold text-slate-700 dark:text-slate-300 self-start">
+                      Xem trước nội dung Pin #{parsedPinterest.pinId}
+                    </p>
+                    <PinterestGifEmbed
+                      pinUrl={parsedPinterest.normalizedUrl}
+                      pinId={parsedPinterest.pinId}
+                      embedUrl={parsedPinterest.embedUrl}
+                      variant="preview"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setGifPickerOpen(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="button"
+                  disabled={!parsedPinterest.valid}
+                  onClick={() => {
+                    if (!parsedPinterest.valid) return;
+                    setPendingAttachment({
+                      url: parsedPinterest.normalizedUrl,
+                      embedUrl: parsedPinterest.embedUrl,
+                      pinId: parsedPinterest.pinId,
+                      fileName: `Pinterest Meme GIF (#${parsedPinterest.pinId})`,
+                      fileSize: 'GIF',
+                      kind: 'pinterest_gif',
+                    });
+                    setGifPickerOpen(false);
+                    setPinterestUrlInput('');
+                    composerInputRef.current?.focus();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-semibold transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Chọn GIF này</span>
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Pinterest GIF Large View Lightbox */}
+      <AnimatePresence>
+        {lightboxPinterest && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-xs p-4"
+            role="dialog"
+            aria-modal="true"
+            onClick={() => setLightboxPinterest(null)}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.94 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.94 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              className="relative flex flex-col items-center gap-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="w-full flex items-center justify-between gap-3">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 truncate">
+                  {lightboxPinterest.title}
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <a
+                    href={lightboxPinterest.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Mở Pinterest</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setLightboxPinterest(null)}
+                    className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-slate-700"
+                    aria-label="Đóng GIF"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              <PinterestGifEmbed
+                pinUrl={lightboxPinterest.url}
+                pinId={lightboxPinterest.pinId}
+                embedUrl={lightboxPinterest.embedUrl}
+                variant="lightbox"
+              />
             </motion.div>
           </motion.div>
         )}

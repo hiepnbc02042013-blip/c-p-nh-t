@@ -1,16 +1,24 @@
-import crypto from 'crypto';
+import { getRequestListener } from '@hono/node-server';
 import dotenv from 'dotenv';
 import express from 'express';
 import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
+import { createApiRouter } from './server/apiRouter.ts';
 import { verifyTokenAsync } from './server/auth.ts';
-import { createApiApp } from './server/createApiApp.ts';
 import { supabaseData } from './server/dataModules.ts';
-import { markDataMutated } from './server/republishSync.ts';
-import { store } from './server/store.ts';
+import { recordDmStreakActivity } from './server/dmStreakService.ts';
+import { getLocalFallbackBackend } from './server/localFallback.ts';
+import { initNodeLocalBackend } from './server/nodeLocalBackend.ts';
+import { markDataMutated, scheduleSilentRepublishSync } from './server/republishSync.ts';
+import { randomHex } from './server/runtimeEnv.ts';
 import { isSupabaseConfigured } from './server/supabase.ts';
+import {
+  enqueueVoiceCallSignal,
+  logVoiceCallDiagnostic,
+} from './server/voiceCallService.ts';
+import { normalizePinterestAttachment } from './src/utils/pinterest.ts';
 import type {
   ChatAttachment,
   DirectMessage,
@@ -19,6 +27,7 @@ import type {
 } from './src/types.ts';
 
 dotenv.config();
+initNodeLocalBackend();
 
 function sanitizeText(val: unknown, maxLen: number): string {
   if (typeof val !== 'string') return '';
@@ -46,6 +55,9 @@ function isSafeAttachmentUrl(url: string): boolean {
 function sanitizeWsAttachment(raw: unknown): ChatAttachment | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const att = raw as Record<string, unknown>;
+  if (att.kind === 'pinterest_gif') {
+    return normalizePinterestAttachment(att);
+  }
   if (typeof att.url !== 'string' || !isSafeAttachmentUrl(att.url)) return undefined;
   const kind: ChatAttachment['kind'] =
     att.kind === 'image' ? 'image' : att.kind === 'video' ? 'video' : 'document';
@@ -115,11 +127,32 @@ async function startServer() {
     sendToUser(seenPayload.peerId, { type: 'chat:seen', ...seenPayload });
   }
 
-  const app = createApiApp({
+  void scheduleSilentRepublishSync();
+
+  const apiRouter = createApiRouter({
     onDirectMessageCreated: broadcastChatMessage,
     onDirectMessageUpdated: broadcastChatUpdated,
     onDirectMessagesSeen: broadcastChatSeen,
+    onVoiceCallEvent: (targetUserId, event) => sendToUser(targetUserId, event),
+    onStreakUpdated: (senderId, receiverId, forSender, forReceiver) => {
+      sendToUser(senderId, { type: 'dm:streak', streak: forSender });
+      if (receiverId !== senderId) {
+        sendToUser(receiverId, { type: 'dm:streak', streak: forReceiver });
+      }
+    },
   });
+
+  const apiRequestListener = getRequestListener((req) => apiRouter.fetch(req));
+
+  const app = express();
+  app.use((req, res, next) => {
+    const urlPath = req.url.split('?')[0];
+    if (urlPath === '/api' || urlPath.startsWith('/api/')) {
+      return apiRequestListener(req, res);
+    }
+    next();
+  });
+
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
   const wsMessageRate = new Map<string, { count: number; resetAt: number }>();
@@ -151,6 +184,9 @@ async function startServer() {
           forwardedFrom?: { originalSenderName?: string; originalMessageId?: string };
           clientRequestId?: string;
           isTyping?: boolean;
+          callId?: string;
+          callToken?: string;
+          data?: unknown;
         };
 
         if (data.type === 'auth' && typeof data.token === 'string') {
@@ -217,9 +253,11 @@ async function startServer() {
             bucket.count += 1;
           }
 
-          const localSender = !isSupabaseConfigured()
-            ? store.getState().users.find((u) => u.id === authedUserId)
-            : null;
+          const local = getLocalFallbackBackend();
+          const localSender =
+            !isSupabaseConfigured() && local
+              ? local.getState().users.find((u) => u.id === authedUserId)
+              : null;
           const activeSender = isSupabaseConfigured()
             ? await supabaseData.getAuthUserById(authedUserId)
             : localSender;
@@ -236,7 +274,7 @@ async function startServer() {
           if (rawReplyId) {
             const quoted = isSupabaseConfigured()
               ? await supabaseData.getDirectMessageById(rawReplyId).catch(() => null)
-              : store.getState().directMessages.find((m) => m.id === rawReplyId) || null;
+              : local?.getState().directMessages.find((m) => m.id === rawReplyId) || null;
             if (
               quoted &&
               ((quoted.senderId === activeSender.id && quoted.receiverId === receiverId) ||
@@ -263,7 +301,7 @@ async function startServer() {
             if (origId) {
               const origMsg = isSupabaseConfigured()
                 ? await supabaseData.getDirectMessageById(origId).catch(() => null)
-                : store.getState().directMessages.find((m) => m.id === origId) || null;
+                : local?.getState().directMessages.find((m) => m.id === origId) || null;
               if (
                 origMsg &&
                 (origMsg.senderId === activeSender.id || origMsg.receiverId === activeSender.id)
@@ -291,17 +329,25 @@ async function startServer() {
               forwardedFrom: safeForwardedFrom,
               clientRequestId,
             });
+            const streakResult = await recordDmStreakActivity(activeSender.id, receiverId);
             markDataMutated();
             broadcastChatMessage(created);
+            if (streakResult) {
+              sendToUser(activeSender.id, { type: 'dm:streak', streak: streakResult.forSender });
+              if (receiverId !== activeSender.id) {
+                sendToUser(receiverId, { type: 'dm:streak', streak: streakResult.forReceiver });
+              }
+            }
             if (clientRequestId && ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: 'chat:ack', clientRequestId, message: created }));
             }
             return;
           }
 
-          const receiver = store.getState().users.find((u) => u.id === receiverId && !u.locked);
+          if (!local) return;
+          const receiver = local.getState().users.find((u) => u.id === receiverId && !u.locked);
           if (!receiver) return;
-          const created = await store.mutate((draft) => {
+          const created = await local.mutate((draft) => {
             if (clientRequestId) {
               draft.clientRequests = draft.clientRequests || {};
               const reqKey = `${activeSender.id}:dm:${clientRequestId}`;
@@ -312,7 +358,7 @@ async function startServer() {
               }
             }
             const msg: DirectMessage = {
-              id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+              id: `msg-${randomHex(4)}`,
               senderId: activeSender.id,
               senderName: activeSender.name,
               senderSystemRole: activeSender.role,
@@ -330,10 +376,65 @@ async function startServer() {
             }
             return msg;
           });
+          const streakResult = await recordDmStreakActivity(activeSender.id, receiver.id);
           markDataMutated();
           broadcastChatMessage(created);
+          if (streakResult) {
+            sendToUser(activeSender.id, { type: 'dm:streak', streak: streakResult.forSender });
+            if (receiver.id !== activeSender.id) {
+              sendToUser(receiver.id, { type: 'dm:streak', streak: streakResult.forReceiver });
+            }
+          }
           if (clientRequestId && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'chat:ack', clientRequestId, message: created }));
+          }
+          return;
+        }
+
+        if (
+          (data.type === 'call:offer' ||
+            data.type === 'call:answer' ||
+            data.type === 'call:ice' ||
+            data.type === 'call:ice-restart') &&
+          authedUserId
+        ) {
+          const callId = sanitizeText(data.callId, 120);
+          if (!callId) return;
+          try {
+            const { call, peerId } = await enqueueVoiceCallSignal({
+              actorId: authedUserId,
+              callId,
+              signalType: data.type,
+              data: data.data,
+              callToken: typeof data.callToken === 'string' ? data.callToken : undefined,
+            });
+            sendToUser(peerId, {
+              type: data.type,
+              callId: call.id,
+              fromUserId: authedUserId,
+              data: data.data,
+            });
+            if (data.type === 'call:offer') {
+              logVoiceCallDiagnostic({ event: 'offer_sent', callId: call.id, status: call.status });
+            } else if (data.type === 'call:answer') {
+              logVoiceCallDiagnostic({ event: 'answer_sent', callId: call.id, status: call.status });
+            } else if (data.type === 'call:ice') {
+              logVoiceCallDiagnostic({
+                event: 'ice_candidate_sent',
+                callId: call.id,
+                status: call.status,
+              });
+            }
+          } catch (err: any) {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'call:error',
+                  callId,
+                  error: err?.message || 'Bạn không có quyền gửi tín hiệu vào cuộc gọi riêng này.',
+                })
+              );
+            }
           }
         }
       } catch {
@@ -348,8 +449,9 @@ async function startServer() {
         if (userSockets.get(closedUserId)!.size === 0) {
           userSockets.delete(closedUserId);
           const lastSeenAt = new Date().toISOString();
-          if (!isSupabaseConfigured()) {
-            void store.mutate((draft) => {
+          const local = getLocalFallbackBackend();
+          if (!isSupabaseConfigured() && local) {
+            void local.mutate((draft) => {
               const target = draft.users.find((u) => u.id === closedUserId);
               if (target) target.lastSeenAt = lastSeenAt;
             });

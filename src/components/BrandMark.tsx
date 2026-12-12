@@ -140,16 +140,19 @@ export function SafeImage({
   alt,
   className = '',
   fallbackTitle,
+  onErrorRetry,
 }: {
   src: string;
   alt: string;
   className?: string;
   fallbackTitle?: string;
+  onErrorRetry?: () => Promise<boolean> | boolean;
 }) {
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [inView, setInView] = useState(() => typeof IntersectionObserver === 'undefined');
   const containerRef = useRef<HTMLDivElement>(null);
+  const retriedForSrcRef = useRef<string | null>(null);
 
   useEffect(() => {
     setFailed(false);
@@ -175,6 +178,19 @@ export function SafeImage({
     observer.observe(el);
     return () => observer.disconnect();
   }, [inView]);
+
+  const handleImgError = async () => {
+    if (onErrorRetry && src && retriedForSrcRef.current !== src) {
+      retriedForSrcRef.current = src;
+      try {
+        const refreshed = await onErrorRetry();
+        if (refreshed) return;
+      } catch {
+        // fall through to failed state
+      }
+    }
+    setFailed(true);
+  };
 
   if (failed || !src) {
     return (
@@ -207,7 +223,7 @@ export function SafeImage({
       decoding="async"
       referrerPolicy="no-referrer"
       onLoad={() => setLoaded(true)}
-      onError={() => setFailed(true)}
+      onError={() => void handleImgError()}
       className={`${className} transition-opacity duration-200 ${loaded ? 'opacity-100' : 'opacity-80'}`}
     />
   );
@@ -222,16 +238,19 @@ export function SafeVideo({
   posterUrl,
   title,
   className = '',
+  onErrorRetry,
 }: {
   src: string;
   posterUrl?: string;
   title: string;
   className?: string;
+  onErrorRetry?: () => Promise<boolean> | boolean;
 }) {
   const [activated, setActivated] = useState(false);
   const [failed, setFailed] = useState(false);
   const [inView, setInView] = useState(() => typeof IntersectionObserver === 'undefined');
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const retriedForSrcRef = useRef<string | null>(null);
 
   useEffect(() => {
     setFailed(false);
@@ -258,6 +277,19 @@ export function SafeVideo({
     return () => observer.disconnect();
   }, [inView]);
 
+  const handleMediaError = async (currentUrl: string) => {
+    if (onErrorRetry && currentUrl && retriedForSrcRef.current !== currentUrl) {
+      retriedForSrcRef.current = currentUrl;
+      try {
+        const refreshed = await onErrorRetry();
+        if (refreshed) return;
+      } catch {
+        // fall through to failed state
+      }
+    }
+    setFailed(true);
+  };
+
   if (failed || !src) {
     return (
       <div
@@ -281,6 +313,12 @@ export function SafeVideo({
             alt={title}
             loading="lazy"
             decoding="async"
+            onError={() => {
+              if (onErrorRetry && posterUrl && retriedForSrcRef.current !== posterUrl) {
+                retriedForSrcRef.current = posterUrl;
+                void onErrorRetry();
+              }
+            }}
             className="w-full max-h-60 object-cover opacity-85 group-hover:opacity-95 transition-opacity"
           />
         ) : (
@@ -311,7 +349,7 @@ export function SafeVideo({
       autoPlay
       playsInline
       preload="metadata"
-      onError={() => setFailed(true)}
+      onError={() => void handleMediaError(src)}
       className={`rounded-xl max-h-64 w-full bg-black ${className}`}
     />
   );

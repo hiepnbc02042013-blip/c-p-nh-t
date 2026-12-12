@@ -14,9 +14,9 @@ export interface PresenceState {
 }
 
 /**
- * Manages live online presence using a single shared channel:
+ * Manages live online presence across both:
+ * - Shared /ws/chat WebSocket singleton (Cloudflare Durable Objects in production & ws in local Node)
  * - Supabase Realtime Presence when Supabase client is configured
- * - Shared /ws/chat WebSocket singleton when running on local Node preview
  * Plus periodic last_seen_at persistence pings while the tab is visible and online.
  */
 export function usePresence(user: AuthUser | null, isOnline: boolean): PresenceState {
@@ -32,7 +32,13 @@ export function usePresence(user: AuthUser | null, isOnline: boolean): PresenceS
 
     let active = true;
     let cleanupChannel: (() => void) | undefined;
-    let unsubscribeWs: (() => void) | undefined;
+    let wsOnline = new Set<string>();
+    let sbOnline = new Set<string>();
+
+    const publishMergedPresence = () => {
+      if (!active) return;
+      setOnlineUserIds(new Set([...wsOnline, ...sbOnline]));
+    };
 
     const pingPresence = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -48,34 +54,31 @@ export function usePresence(user: AuthUser | null, isOnline: boolean): PresenceS
     pingPresence();
     const heartbeatTimer = setInterval(pingPresence, 60_000);
 
+    // Always connect shared WebSocket hub (Cloudflare Durable Objects / Node ws)
+    const unsubscribeWs = subscribeChatSocket((evt) => {
+      if (!active) return;
+      if (evt.type === 'presence:list') {
+        wsOnline = new Set(evt.onlineUserIds);
+        publishMergedPresence();
+      } else if (evt.type === 'presence:update') {
+        const next = new Set(wsOnline);
+        if (evt.isOnline) {
+          next.add(evt.userId);
+        } else {
+          next.delete(evt.userId);
+        }
+        wsOnline = next;
+        publishMergedPresence();
+        if (!evt.isOnline && evt.lastSeenAt) {
+          setLastSeenMap((prev) => ({ ...prev, [evt.userId]: evt.lastSeenAt! }));
+        }
+      }
+    });
+    connectChatSocket(user.id);
+
     (async () => {
       const supabase = await getSupabaseClient();
-      if (!active) return;
-
-      if (!supabase) {
-        // Shared WebSocket presence in local Node mode (no duplicate WS connections)
-        unsubscribeWs = subscribeChatSocket((evt) => {
-          if (!active) return;
-          if (evt.type === 'presence:list') {
-            setOnlineUserIds(new Set(evt.onlineUserIds));
-          } else if (evt.type === 'presence:update') {
-            setOnlineUserIds((prev) => {
-              const next = new Set(prev);
-              if (evt.isOnline) {
-                next.add(evt.userId);
-              } else {
-                next.delete(evt.userId);
-              }
-              return next;
-            });
-            if (!evt.isOnline && evt.lastSeenAt) {
-              setLastSeenMap((prev) => ({ ...prev, [evt.userId]: evt.lastSeenAt! }));
-            }
-          }
-        });
-        connectChatSocket(user.id);
-        return;
-      }
+      if (!supabase || !active) return;
 
       const channel = supabase.channel('to3-presence', {
         config: {
@@ -86,8 +89,8 @@ export function usePresence(user: AuthUser | null, isOnline: boolean): PresenceS
       const syncOnlineSet = () => {
         if (!active) return;
         const state = channel.presenceState<Record<string, unknown>>();
-        const nextSet = new Set<string>(Object.keys(state));
-        setOnlineUserIds(nextSet);
+        sbOnline = new Set<string>(Object.keys(state));
+        publishMergedPresence();
       };
 
       channel
@@ -127,7 +130,7 @@ export function usePresence(user: AuthUser | null, isOnline: boolean): PresenceS
       active = false;
       clearInterval(heartbeatTimer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      if (unsubscribeWs) unsubscribeWs();
+      unsubscribeWs();
       if (cleanupChannel) cleanupChannel();
     };
   }, [user, isOnline]);

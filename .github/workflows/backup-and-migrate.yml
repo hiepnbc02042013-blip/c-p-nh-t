@@ -1,0 +1,125 @@
+name: Safe Backup, Migration & Cloudflare Republish
+
+on:
+  schedule:
+    - cron: '0 19 * * *' # 02:00 AM GMT+7 hàng ngày
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Chỉ kiểm tra mã nguồn, sao lưu & xác minh (không chạy SQL migration hoặc deploy Cloudflare)'
+        required: false
+        default: 'false'
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supabase-backup-and-migrate
+  cancel-in-progress: false
+
+jobs:
+  backup-verify-migrate-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Step 1 — Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Step 2 — Setup Node.js & Install dependencies
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Step 3 — Verify TypeScript, Vite Frontend & Worker Bundle
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
+          CF_PAGES_COMMIT_SHA: ${{ github.sha }}
+        run: |
+          npm run lint
+          npm run build
+          npx esbuild cloudflare/worker.ts --bundle --platform=neutral --main-fields=browser,module,main --format=esm --conditions=workerd --outfile=/tmp/worker-check.mjs
+          rm -f /tmp/worker-check.mjs
+
+      - name: Step 4 — Check required secrets & install PostgreSQL client
+        run: |
+          if [ -z "${{ secrets.SUPABASE_URL }}" ] || [ -z "${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}" ]; then
+            echo "Thiếu SUPABASE_URL hoặc SUPABASE_SERVICE_ROLE_KEY trong GitHub Actions Secrets."
+            exit 1
+          fi
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+
+      - name: Step 5 — Backup Database, Auth Metadata & Storage (with Auto-Discovery)
+        id: backup
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          BACKUP_DIR="${{ runner.temp }}/to3-backup-$(date -u +%Y%m%dT%H%M%SZ)"
+          echo "backup_dir=$BACKUP_DIR" >> "$GITHUB_OUTPUT"
+          node scripts/backup-supabase.mjs --out-dir "$BACKUP_DIR" --upload-private
+
+      - name: Step 6 — Verify Backup Integrity (Hard Gate)
+        env:
+          BACKUP_DIR: ${{ steps.backup.outputs.backup_dir }}
+        run: |
+          node scripts/backup-supabase.mjs --verify-only "$BACKUP_DIR"
+
+      - name: Upload Private Workflow Artifact (Retention 14 days, Never committed to Git)
+        if: always() && steps.backup.outputs.backup_dir != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: to3-supabase-backup-${{ github.run_number }}
+          path: ${{ steps.backup.outputs.backup_dir }}
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Step 7 — Run Backward-Compatible SQL Migrations (Only if Backup Verified)
+        if: success() && github.event_name != 'schedule' && github.event.inputs.dry_run != 'true'
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          BACKUP_DIR: ${{ steps.backup.outputs.backup_dir }}
+        run: |
+          if [ -n "$SUPABASE_DB_URL" ]; then
+            node scripts/run-supabase-migration.mjs --backup-dir "$BACKUP_DIR"
+          else
+            echo "Bỏ qua chạy SQL migration tự động vì chưa khai báo SUPABASE_DB_URL."
+          fi
+
+      - name: Step 8 — Deploy Cloudflare Workers & Pages (When Cloudflare Secrets are Configured)
+        if: success() && github.event_name != 'schedule' && github.event.inputs.dry_run != 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            npx --yes wrangler deploy --var WORKERS_CI_COMMIT_SHA:${{ github.sha }}
+            if [ -n "$CLOUDFLARE_PAGES_PROJECT" ]; then
+              npx --yes wrangler pages deploy dist --project-name="$CLOUDFLARE_PAGES_PROJECT" --commit-hash="${{ github.sha }}"
+            else
+              echo "Chưa khai báo vars.CLOUDFLARE_PAGES_PROJECT; Cloudflare Pages Git integration sẽ tự triển khai frontend."
+            fi
+          else
+            echo "Bỏ qua deploy bằng Wrangler CLI vì chưa khai báo CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID."
+          fi
+
+      - name: Step 9 & 10 — Verify Post-Republish DB, Storage, API Health & Record Run
+        if: success() && github.event_name != 'schedule'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          BACKUP_DIR: ${{ steps.backup.outputs.backup_dir }}
+          APP_PUBLIC_URL: ${{ vars.APP_PUBLIC_URL }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          node scripts/verify-post-republish.mjs --backup-dir "$BACKUP_DIR"

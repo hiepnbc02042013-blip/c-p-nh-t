@@ -1,3 +1,4 @@
+import { apiUrl } from './api';
 import { clearAllCaches } from './cache';
 
 const SYNC_META_STORAGE_KEY = 'to3_republish_meta';
@@ -89,7 +90,7 @@ export function startSilentRepublishSync(callbacks: {
     inFlight = true;
 
     try {
-      const res = await fetch('/api/health', {
+      const res = await fetch(apiUrl('/api/health'), {
         method: 'GET',
         cache: 'no-store',
         headers: {

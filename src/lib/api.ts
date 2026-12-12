@@ -1,50 +1,252 @@
 import { clearAllCaches } from './cache';
 import { getSupabaseClient } from './supabase';
 
+const LOCAL_SESSION_TOKEN_KEY = 'to3_local_session_token';
+const AUTH_SYNC_CHANNEL = 'to3-auth-sync';
+const AUTH_SYNC_STORAGE_KEY = 'to3_auth_sync_event';
+
+export type AuthSyncAction = 'SIGNED_IN' | 'SIGNED_OUT' | 'TOKEN_REFRESHED';
+
 let memoryToken: string | null = null;
+let refreshPromise: Promise<string | null> | null = null;
+
+export function getApiBaseUrl(): string {
+  const raw =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? ((import.meta.env as Record<string, string | undefined>).VITE_API_BASE_URL || '')
+      : '';
+  return raw.trim().replace(/\/+$/, '');
+}
+
+export function apiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const base = getApiBaseUrl();
+  if (!base) return path;
+  return `${base}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+export function wsUrl(path: string): string {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const base = getApiBaseUrl();
+  if (base) {
+    try {
+      const parsed = new URL(base);
+      parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+      parsed.pathname = `${parsed.pathname.replace(/\/+$/, '')}${normalizedPath}`;
+      parsed.search = '';
+      parsed.hash = '';
+      return parsed.toString();
+    } catch {
+      // fall through to same-origin location
+    }
+  }
+  const protocol =
+    typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const host = typeof window !== 'undefined' ? window.location.host : 'localhost:3000';
+  return `${protocol}//${host}${normalizedPath}`;
+}
+
+function getTabId(): string {
+  if (typeof window === 'undefined') return 'ssr';
+  const w = window as unknown as { __to3TabId?: string };
+  if (!w.__to3TabId) {
+    w.__to3TabId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+  return w.__to3TabId;
+}
+
+export class ApiHttpError extends Error {
+  status: number;
+  code?: string;
+  latestUpdatedAt?: string;
+  constructor(message: string, status: number, code?: string, latestUpdatedAt?: string) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+    this.code = code;
+    this.latestUpdatedAt = latestUpdatedAt;
+  }
+}
+
+export function isAuthHttpError(err: unknown): boolean {
+  return err instanceof ApiHttpError && (err.status === 401 || err.status === 403);
+}
+
+export function isConflictHttpError(err: unknown): boolean {
+  return err instanceof ApiHttpError && err.status === 409;
+}
+
+export function notifyAuthSync(type: AuthSyncAction) {
+  if (typeof window === 'undefined') return;
+  const payload = { type, sourceTabId: getTabId(), at: Date.now() };
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(AUTH_SYNC_CHANNEL);
+      ch.postMessage(payload);
+      ch.close();
+    }
+  } catch {
+    // ignore BroadcastChannel failures
+  }
+  try {
+    window.localStorage.setItem(AUTH_SYNC_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
+export function subscribeAuthSync(callback: (type: AuthSyncAction) => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const myTabId = getTabId();
+  let lastHandledAt = 0;
+
+  const dispatch = (payload: { type?: AuthSyncAction; sourceTabId?: string; at?: number } | null) => {
+    if (!payload || !payload.type || payload.sourceTabId === myTabId) return;
+    if (payload.at && payload.at <= lastHandledAt) return;
+    lastHandledAt = payload.at || Date.now();
+    callback(payload.type);
+  };
+
+  let ch: BroadcastChannel | null = null;
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      ch = new BroadcastChannel(AUTH_SYNC_CHANNEL);
+      ch.onmessage = (ev) => {
+        dispatch(ev.data);
+      };
+    }
+  } catch {
+    ch = null;
+  }
+
+  const onStorage = (ev: StorageEvent) => {
+    if (ev.key === AUTH_SYNC_STORAGE_KEY && ev.newValue) {
+      try {
+        dispatch(JSON.parse(ev.newValue));
+      } catch {
+        // ignore malformed storage sync payload
+      }
+    }
+  };
+  window.addEventListener('storage', onStorage);
+
+  return () => {
+    window.removeEventListener('storage', onStorage);
+    if (ch) {
+      try {
+        ch.close();
+      } catch {
+        // ignore
+      }
+    }
+  };
+}
 
 export function setAuthToken(token: string | null) {
   memoryToken = token;
 }
 
 export function getAuthToken(): string | null {
-  return memoryToken;
+  if (memoryToken) return memoryToken;
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = window.localStorage.getItem(LOCAL_SESSION_TOKEN_KEY);
+      if (stored) {
+        memoryToken = stored;
+        return stored;
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return null;
 }
 
 export async function setAuthSession(accessToken: string | null, refreshToken?: string | null) {
   memoryToken = accessToken;
   const client = await getSupabaseClient();
-  if (!client) return;
+  if (!client) {
+    if (typeof window !== 'undefined') {
+      try {
+        if (accessToken) {
+          window.localStorage.setItem(LOCAL_SESSION_TOKEN_KEY, accessToken);
+        } else {
+          window.localStorage.removeItem(LOCAL_SESSION_TOKEN_KEY);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    notifyAuthSync(accessToken ? 'SIGNED_IN' : 'SIGNED_OUT');
+    return;
+  }
 
   if (accessToken && refreshToken) {
     await client.auth.setSession({
       access_token: accessToken,
       refresh_token: refreshToken,
     });
-  } else if (!accessToken) {
+    notifyAuthSync('SIGNED_IN');
+  } else if (accessToken) {
+    notifyAuthSync('SIGNED_IN');
+  } else {
     await client.auth.signOut();
+    notifyAuthSync('SIGNED_OUT');
   }
 }
 
-export async function clearAuthSession() {
+export async function clearAuthSession(options?: { broadcast?: boolean }) {
   memoryToken = null;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(LOCAL_SESSION_TOKEN_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }
   clearAllCaches();
   const client = await getSupabaseClient();
   if (client) {
-    await client.auth.signOut();
+    await client.auth.signOut().catch(() => {});
+  }
+  if (options?.broadcast !== false) {
+    notifyAuthSync('SIGNED_OUT');
   }
 }
 
 export async function resolveAccessToken(): Promise<string | null> {
-  if (memoryToken) return memoryToken;
   const client = await getSupabaseClient();
-  if (!client) return null;
+  if (!client) {
+    return getAuthToken();
+  }
   const { data } = await client.auth.getSession();
-  const token = data.session?.access_token || null;
+  const token = data.session?.access_token || memoryToken || null;
   if (token) {
     memoryToken = token;
   }
   return token;
+}
+
+export async function refreshAccessTokenSafe(): Promise<string | null> {
+  if (refreshPromise) return refreshPromise;
+  refreshPromise = (async () => {
+    const client = await getSupabaseClient();
+    if (!client) return null;
+    try {
+      const { data, error } = await client.auth.refreshSession();
+      if (error || !data.session?.access_token) {
+        return null;
+      }
+      memoryToken = data.session.access_token;
+      notifyAuthSync('TOKEN_REFRESHED');
+      return data.session.access_token;
+    } catch {
+      return null;
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+  return refreshPromise;
 }
 
 export class NetworkConnectionError extends Error {
@@ -65,25 +267,44 @@ export function isNetworkFailure(err: unknown): boolean {
   return false;
 }
 
+function shouldSkipRefreshRetry(url: string): boolean {
+  return (
+    url.includes('/api/auth/login') ||
+    url.includes('/api/auth/register') ||
+    url.includes('/api/auth/change-password') ||
+    url.includes('/api/admin/login') ||
+    url.includes('/api/admin/setup')
+  );
+}
+
 async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     throw new NetworkConnectionError();
   }
 
-  const headers = new Headers(options.headers || {});
-  const token = await resolveAccessToken();
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
-  if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
+  const performFetch = async (token: string | null) => {
+    const headers = new Headers(options.headers || {});
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    try {
+      return await fetch(apiUrl(url), { ...options, headers });
+    } catch {
+      throw new NetworkConnectionError();
+    }
+  };
 
-  let res: Response;
-  try {
-    res = await fetch(url, { ...options, headers });
-  } catch {
-    throw new NetworkConnectionError();
+  const initialToken = await resolveAccessToken();
+  let res = await performFetch(initialToken);
+
+  if (res.status === 401 && initialToken && !shouldSkipRefreshRetry(url)) {
+    const refreshedToken = await refreshAccessTokenSafe();
+    if (refreshedToken && refreshedToken !== initialToken) {
+      res = await performFetch(refreshedToken);
+    }
   }
 
   const contentType = res.headers.get('content-type') || '';
@@ -91,7 +312,12 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
 
   if (!res.ok) {
     const errMsg = data?.error || `Yêu cầu thất bại (mã ${res.status}).`;
-    throw new Error(errMsg);
+    throw new ApiHttpError(
+      errMsg,
+      res.status,
+      typeof data?.code === 'string' ? data.code : undefined,
+      typeof data?.latestUpdatedAt === 'string' ? data.latestUpdatedAt : undefined
+    );
   }
   return data as T;
 }
@@ -131,6 +357,7 @@ export async function apiUpload(
 ): Promise<{
   url: string;
   storedFileName: string;
+  storagePath?: string;
   originalName: string;
   fileSize: string;
   kind?: 'image' | 'video' | 'document';
@@ -168,6 +395,7 @@ export async function apiUpload(
         return {
           url: signed.readUrl,
           storedFileName: signed.storagePath,
+          storagePath: signed.storagePath,
           originalName: signed.originalName || file.name,
           fileSize: signed.fileSize || `${(file.size / (1024 * 1024)).toFixed(1)} MB`,
           kind: signed.kind,
@@ -190,6 +418,12 @@ export async function apiUpload(
   });
 }
 
+export function apiRefreshDmAttachment(
+  messageId: string
+): Promise<{ attachment?: import('../types').ChatAttachment | null }> {
+  return apiPost(`/api/messages/${encodeURIComponent(messageId)}/refresh-attachment`, {});
+}
+
 export async function streamAiChat(params: {
   message: string;
   history: Array<{ role: 'user' | 'model'; text: string }>;
@@ -208,7 +442,7 @@ export async function streamAiChat(params: {
 
   let res: Response;
   try {
-    res = await fetch('/api/ai/chat-stream', {
+    res = await fetch(apiUrl('/api/ai/chat-stream'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ message: params.message, history: params.history }),

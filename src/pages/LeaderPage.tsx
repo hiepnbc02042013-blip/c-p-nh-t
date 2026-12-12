@@ -17,7 +17,16 @@ import { RoleBadge } from '../components/BrandMark';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { SaveStatusBadge } from '../components/SaveStatusBadge';
 import { generateClientRequestId, useServerDraft } from '../hooks/useAutoSave';
-import { apiDelete, apiGet, apiPatch, apiPost, formatViDate, isNetworkFailure } from '../lib/api';
+import {
+  apiDelete,
+  apiGet,
+  apiPatch,
+  apiPost,
+  formatViDate,
+  isConflictHttpError,
+  isNetworkFailure,
+} from '../lib/api';
+import { enqueueOfflineOperation } from '../lib/offlineQueue';
 import type {
   Announcement,
   AnnouncementCategory,
@@ -149,6 +158,47 @@ export function LeaderPage({
 
   const handleSaveAnn = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!user) return;
+
+    const queueOffline = async () => {
+      if (editingAnn) {
+        enqueueOfflineOperation(user.id, {
+          type: 'announcement:update',
+          payload: {
+            id: editingAnn.id,
+            title: annTitle,
+            content: annContent,
+            category: annCategory,
+            isPinned: annPinned,
+            expectedUpdatedAt: editingAnn.updatedAt || editingAnn.createdAt,
+          },
+        });
+      } else {
+        enqueueOfflineOperation(user.id, {
+          type: 'announcement:create',
+          payload: {
+            title: annTitle,
+            content: annContent,
+            category: annCategory,
+            isPinned: annPinned,
+            isImportant: annPinned || annCategory === 'Khẩn cấp',
+            clientRequestId: annRequestIdRef.current,
+          },
+        });
+      }
+      await annDraft.clearDraft();
+      resetAnnForm(false);
+      onToast(
+        'Mất kết nối Internet. Thông báo đã lưu vào hàng đợi và sẽ tự đồng bộ khi có mạng lại.',
+        'error'
+      );
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      await queueOffline();
+      return;
+    }
+
     setSavingAnn(true);
     setAnnSubmitStatus('saving');
     setAnnSubmitError(null);
@@ -159,6 +209,7 @@ export function LeaderPage({
           content: annContent,
           category: annCategory,
           isPinned: annPinned,
+          expectedUpdatedAt: editingAnn.updatedAt || editingAnn.createdAt,
         });
         onToast('Đã cập nhật thông báo Tổ 3!', 'success');
       } else {
@@ -177,9 +228,15 @@ export function LeaderPage({
       await onRefresh();
     } catch (err: any) {
       if (isNetworkFailure(err)) {
-        setAnnSubmitStatus('offline');
-        setAnnSubmitError('Mất kết nối Internet.');
-        onToast('Mất kết nối Internet. Nội dung thông báo vẫn được giữ nguyên.', 'error');
+        await queueOffline();
+      } else if (isConflictHttpError(err)) {
+        setAnnSubmitStatus('error');
+        setAnnSubmitError(err?.message || 'Dữ liệu đã thay đổi ở phiên khác.');
+        onToast(
+          err?.message || 'Thông báo đã được chỉnh sửa ở thiết bị khác — Đang tải lại bản mới nhất.',
+          'error'
+        );
+        await onRefresh();
       } else {
         setAnnSubmitStatus('error');
         setAnnSubmitError(err?.message || 'Không thể lưu – vui lòng thử lại.');

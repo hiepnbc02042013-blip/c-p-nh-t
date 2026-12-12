@@ -24,6 +24,10 @@ import {
   ShieldAlert,
   Database,
   RefreshCw,
+  HardDrive,
+  CheckCircle2,
+  AlertTriangle,
+  History,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { RoleBadge } from '../components/BrandMark';
@@ -37,10 +41,13 @@ import {
   apiPost,
   formatViDate,
   formatViDateTime,
+  isConflictHttpError,
   isNetworkFailure,
   setAuthSession,
 } from '../lib/api';
+import { enqueueOfflineOperation } from '../lib/offlineQueue';
 import type {
+  AdminSyncOverview,
   Announcement,
   AnnouncementCategory,
   AuditLogEntry,
@@ -49,10 +56,52 @@ import type {
   MemberProfile,
   Post,
   PublicStats,
+  RepublishSyncStatus,
   SaveStatus,
   StudyDocument,
   UserRole,
 } from '../types';
+
+const SYNC_STATUS_META: Record<
+  RepublishSyncStatus,
+  { label: string; badgeClass: string }
+> = {
+  checking: {
+    label: 'Đang kiểm tra',
+    badgeClass: 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800',
+  },
+  backing_up: {
+    label: 'Đang sao lưu',
+    badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-800',
+  },
+  backup_verified: {
+    label: 'Backup thành công',
+    badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800',
+  },
+  updating: {
+    label: 'Đang cập nhật',
+    badgeClass: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800',
+  },
+  syncing: {
+    label: 'Đang đồng bộ',
+    badgeClass: 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800',
+  },
+  completed: {
+    label: 'Hoàn tất',
+    badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800',
+  },
+  failed: {
+    label: 'Thất bại',
+    badgeClass: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800',
+  },
+};
+
+function formatSyncBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 interface AdminPageProps {
   user: AuthUser | null;
@@ -66,7 +115,7 @@ interface AdminPageProps {
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }
 
-type AdminTab = 'accounts' | 'announcements' | 'moderation' | 'members' | 'audit' | 'guide';
+type AdminTab = 'accounts' | 'announcements' | 'moderation' | 'members' | 'sync' | 'audit' | 'guide';
 
 export function AdminPage({
   user,
@@ -84,6 +133,11 @@ export function AdminPage({
     envConfigured: boolean;
     supabaseConfigured?: boolean;
     isAdmin: boolean;
+    turnStatus?: {
+      turnConfigured: boolean;
+      turnServerCount: number;
+      turnWarning: string | null;
+    };
   } | null>(null);
   const [adminName, setAdminName] = useState('Quản trị viên Tổ 3');
   const [adminUsername, setAdminUsername] = useState('');
@@ -161,18 +215,59 @@ export function AdminPage({
   } | null>(null);
   const [confirmLoading, setConfirmLoading] = useState(false);
 
+  // Sync & Republish state
+  const [syncOverview, setSyncOverview] = useState<AdminSyncOverview | null>(null);
+  const [syncLoading, setSyncLoading] = useState(false);
+  const [syncActionStatus, setSyncActionStatus] = useState<RepublishSyncStatus | null>(null);
+
   const fetchAdminData = async () => {
     try {
-      const [allPosts, userList, logs] = await Promise.all([
+      const [allPosts, userList, logs, syncData] = await Promise.all([
         apiGet<Post[]>('/api/posts?includeHidden=true'),
         apiGet<ManagedUserAccount[]>('/api/admin/users'),
         apiGet<AuditLogEntry[]>('/api/admin/audit-logs'),
+        apiGet<AdminSyncOverview>('/api/admin/sync/status').catch(() => null),
       ]);
       setAdminPosts(allPosts);
       setAccounts(userList);
       setAuditLogs(logs);
+      if (syncData) {
+        setSyncOverview(syncData);
+      }
     } catch {
       // ignore on initial mount if auth changes
+    }
+  };
+
+  const handleRefreshSyncStatus = async () => {
+    setSyncLoading(true);
+    setSyncActionStatus('checking');
+    try {
+      const data = await apiGet<AdminSyncOverview>('/api/admin/sync/status');
+      setSyncOverview(data);
+      setSyncActionStatus(data.status);
+    } catch (err: any) {
+      setSyncActionStatus('failed');
+      onToast(err?.message || 'Không thể tải trạng thái đồng bộ.', 'error');
+    } finally {
+      setSyncLoading(false);
+    }
+  };
+
+  const handleRunBackupAndSync = async () => {
+    setSyncLoading(true);
+    setSyncActionStatus('backing_up');
+    try {
+      const data = await apiPost<AdminSyncOverview>('/api/admin/sync/run', {});
+      setSyncOverview(data);
+      setSyncActionStatus(data.status);
+      await fetchAdminData();
+      onToast('Đã kiểm tra toàn vẹn & sao lưu đồng bộ thành công!', 'success');
+    } catch (err: any) {
+      setSyncActionStatus('failed');
+      onToast(err?.message || 'Kiểm tra đồng bộ thất bại.', 'error');
+    } finally {
+      setSyncLoading(false);
     }
   };
 
@@ -182,6 +277,11 @@ export function AdminPage({
       envConfigured: boolean;
       supabaseConfigured?: boolean;
       isAdmin: boolean;
+      turnStatus?: {
+        turnConfigured: boolean;
+        turnServerCount: number;
+        turnWarning: string | null;
+      };
     }>('/api/admin/status')
       .then(setAdminStatus)
       .catch(() => {});
@@ -469,6 +569,46 @@ export function AdminPage({
 
   const handleSaveAnn = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!user) return;
+
+    const queueOffline = async () => {
+      if (editingAnn) {
+        enqueueOfflineOperation(user.id, {
+          type: 'announcement:update',
+          payload: {
+            id: editingAnn.id,
+            title: annTitle,
+            content: annContent,
+            category: annCategory,
+            isPinned: annPinned,
+            expectedUpdatedAt: editingAnn.updatedAt || editingAnn.createdAt,
+          },
+        });
+      } else {
+        enqueueOfflineOperation(user.id, {
+          type: 'announcement:create',
+          payload: {
+            title: annTitle,
+            content: annContent,
+            category: annCategory,
+            isPinned: annPinned,
+            clientRequestId: annRequestIdRef.current,
+          },
+        });
+      }
+      await annDraft.clearDraft();
+      cancelEditAnn(false);
+      onToast(
+        'Mất kết nối Internet. Thông báo đã lưu vào hàng đợi và sẽ tự đồng bộ khi có mạng lại.',
+        'error'
+      );
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      await queueOffline();
+      return;
+    }
+
     setAnnSaveStatus('saving');
     setAnnSaveError(null);
     try {
@@ -478,6 +618,7 @@ export function AdminPage({
           content: annContent,
           category: annCategory,
           isPinned: annPinned,
+          expectedUpdatedAt: editingAnn.updatedAt || editingAnn.createdAt,
         });
         onToast('Đã cập nhật thông báo!', 'success');
       } else {
@@ -495,9 +636,15 @@ export function AdminPage({
       await Promise.all([onRefresh(), fetchAdminData()]);
     } catch (err: any) {
       if (isNetworkFailure(err)) {
-        setAnnSaveStatus('offline');
-        setAnnSaveError('Mất kết nối Internet.');
-        onToast('Mất kết nối Internet. Nội dung đang soạn vẫn được giữ nguyên.', 'error');
+        await queueOffline();
+      } else if (isConflictHttpError(err)) {
+        setAnnSaveStatus('error');
+        setAnnSaveError(err?.message || 'Dữ liệu đã thay đổi ở phiên khác.');
+        onToast(
+          err?.message || 'Thông báo đã được chỉnh sửa ở thiết bị khác — Đang tải lại bản mới nhất.',
+          'error'
+        );
+        await Promise.all([onRefresh(), fetchAdminData()]);
       } else {
         setAnnSaveStatus('error');
         setAnnSaveError(err?.message || 'Không thể lưu – vui lòng thử lại.');
@@ -703,6 +850,19 @@ export function AdminPage({
         </button>
       </div>
 
+      {adminStatus?.isAdmin && adminStatus.turnStatus && !adminStatus.turnStatus.turnConfigured && (
+        <div className="rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-4 py-3.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <p className="font-bold">Cảnh báo cấu hình TURN cho Gọi thoại WebRTC 1–1</p>
+            <p className="opacity-90 leading-relaxed">
+              {adminStatus.turnStatus.turnWarning ||
+                'Chưa cấu hình TURN server (TURN_URL, TURN_USERNAME, TURN_CREDENTIAL). Cuộc gọi chỉ hoạt động ổn định trên cùng mạng/Wi‑Fi; để kết nối ổn định qua 4G/NAT nghiêm ngặt, hãy thêm biến môi trường TURN trên máy chủ.'}
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Admin Metrics */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5">
@@ -814,6 +974,25 @@ export function AdminPage({
           )}
           <Users className="w-3.5 h-3.5 relative z-10" />
           <span className="relative z-10">Thành viên & Tài liệu</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('sync')}
+          className={`relative inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors duration-200 whitespace-nowrap ${
+            tab === 'sync'
+              ? 'text-emerald-600 dark:text-emerald-400'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+          }`}
+        >
+          {tab === 'sync' && (
+            <motion.span
+              layoutId="admin-tab-pill"
+              transition={{ type: 'spring', stiffness: 300, damping: 30, mass: 0.85 }}
+              className="absolute inset-0 rounded-lg bg-white dark:bg-slate-800 shadow-xs"
+            />
+          )}
+          <Database className="w-3.5 h-3.5 relative z-10" />
+          <span className="relative z-10">Đồng bộ & Sao lưu</span>
         </button>
         <button
           type="button"
@@ -1675,7 +1854,297 @@ export function AdminPage({
           </motion.div>
         )}
 
-        {/* Tab 5: Audit Logs */}
+        {/* Tab 5: Republish Sync & Backup Governance */}
+        {tab === 'sync' && (
+          <motion.div
+            key="admin-tab-sync"
+            initial={{ opacity: 0, y: 6 }}
+            animate={{
+              opacity: 1,
+              y: 0,
+              transition: { duration: 0.26, ease: [0.22, 1, 0.36, 1] },
+            }}
+            exit={{
+              opacity: 0,
+              y: -4,
+              transition: { duration: 0.13, ease: [0.4, 0, 1, 1] },
+            }}
+            className="space-y-6"
+          >
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                      Quản lý Đồng bộ Republish & Bảo toàn dữ liệu
+                    </h2>
+                    {(() => {
+                      const effectiveStatus: RepublishSyncStatus =
+                        syncActionStatus || syncOverview?.status || 'completed';
+                      const meta = SYNC_STATUS_META[effectiveStatus];
+                      return (
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-semibold ${meta.badgeClass}`}
+                        >
+                          {effectiveStatus === 'completed' || effectiveStatus === 'backup_verified' ? (
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          ) : effectiveStatus === 'failed' ? (
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                          ) : (
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                          )}
+                          <span>{meta.label}</span>
+                        </span>
+                      );
+                    })()}
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Theo dõi phiên bản phát hành, kiểm tra toàn vẹn Database/Storage, tự động phát hiện bảng/bucket mới và lịch sử đồng bộ (không chứa khóa bí mật hay nội dung tin nhắn).
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={syncLoading}
+                    onClick={handleRefreshSyncStatus}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncLoading ? 'animate-spin' : ''}`} />
+                    <span>Kiểm tra lại</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncLoading}
+                    onClick={handleRunBackupAndSync}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
+                  >
+                    <HardDrive className="w-3.5 h-3.5" />
+                    <span>{syncLoading ? 'Đang xử lý...' : 'Sao lưu & Xác minh ngay'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 8 Key Sync Metrics */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4">
+                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Phiên bản hiện tại
+                  </p>
+                  <p className="font-mono text-sm font-bold text-slate-900 dark:text-white mt-1 truncate">
+                    {syncOverview?.currentVersion || 'Đang tải...'}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4">
+                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Phiên bản mới phát hành
+                  </p>
+                  <p className="font-mono text-sm font-bold text-blue-600 dark:text-blue-400 mt-1 truncate">
+                    {syncOverview?.targetVersion || 'Đang tải...'}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4">
+                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Lần backup gần nhất
+                  </p>
+                  <p className="font-mono-num text-xs font-semibold text-slate-900 dark:text-white mt-1">
+                    {syncOverview?.lastBackupAt
+                      ? formatViDateTime(syncOverview.lastBackupAt)
+                      : 'Chưa chạy backup thủ công'}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4">
+                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Kiểm tra tính toàn vẹn
+                  </p>
+                  <p className="text-sm font-bold text-emerald-600 dark:text-emerald-400 mt-1">
+                    {syncOverview?.integrityStatus === 'verified'
+                      ? 'Đã xác minh (SHA-256)'
+                      : syncOverview?.integrityStatus || 'Chờ xác minh'}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4">
+                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Trạng thái Database
+                  </p>
+                  <p className="font-mono text-xs font-semibold text-slate-900 dark:text-white mt-1">
+                    {syncOverview?.dbStatus || '—'}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4">
+                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Trạng thái Storage
+                  </p>
+                  <p className="font-mono text-xs font-semibold text-slate-900 dark:text-white mt-1">
+                    {syncOverview?.storageStatus || '—'}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4">
+                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Số bảng đã sao lưu / kiểm kê
+                  </p>
+                  <p className="font-mono-num text-sm font-bold text-slate-900 dark:text-white mt-1">
+                    {syncOverview?.tablesBackedUp ?? 0} bảng ({syncOverview?.totalRowsBackedUp ?? 0} dòng)
+                  </p>
+                </div>
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4">
+                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Số lượng tệp Storage
+                  </p>
+                  <p className="font-mono-num text-sm font-bold text-slate-900 dark:text-white mt-1">
+                    {syncOverview?.filesBackedUp ?? 0} tệp ({formatSyncBytes(syncOverview?.totalFileBytes ?? 0)})
+                  </p>
+                </div>
+              </div>
+
+              {syncOverview &&
+                (syncOverview.undiscoveredTables.length > 0 ||
+                  syncOverview.undiscoveredBuckets.length > 0) && (
+                  <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4 text-xs text-amber-800 dark:text-amber-300 space-y-1">
+                    <p className="font-bold flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4" />
+                      <span>Phát hiện dữ liệu mới chưa khai báo policy chính thức</span>
+                    </p>
+                    {syncOverview.undiscoveredTables.length > 0 && (
+                      <p>Bảng mới tự động phát hiện: {syncOverview.undiscoveredTables.join(', ')}</p>
+                    )}
+                    {syncOverview.undiscoveredBuckets.length > 0 && (
+                      <p>Bucket mới tự động phát hiện: {syncOverview.undiscoveredBuckets.join(', ')}</p>
+                    )}
+                  </div>
+                )}
+            </div>
+
+            {/* Discovered Schema & Buckets Catalog */}
+            {syncOverview && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                  <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Database className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <span>Danh mục bảng dữ liệu đã kiểm kê ({syncOverview.discoveredTables.length})</span>
+                  </h3>
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-72 overflow-y-auto">
+                    {syncOverview.discoveredTables.map((tbl) => (
+                      <div key={tbl.name} className="py-2 flex items-center justify-between gap-3 text-xs">
+                        <div>
+                          <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                            {tbl.name}
+                          </span>
+                          <span className="ml-2 text-slate-500 dark:text-slate-400">{tbl.category}</span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono-num text-slate-600 dark:text-slate-300">
+                            {tbl.rowCount} dòng
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+                              tbl.hasBackupPolicy
+                                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                : 'bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+                            }`}
+                          >
+                            {tbl.hasBackupPolicy ? 'Chuẩn hóa' : 'Tự động phát hiện'}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                  <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <HardDrive className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                    <span>Kho lưu trữ tệp Storage ({syncOverview.discoveredBuckets.length})</span>
+                  </h3>
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {syncOverview.discoveredBuckets.map((b) => (
+                      <div key={b.name} className="py-2.5 flex items-center justify-between gap-3 text-xs">
+                        <div>
+                          <p className="font-mono font-semibold text-slate-900 dark:text-white">{b.name}</p>
+                          <p className="text-slate-500 dark:text-slate-400">
+                            {b.isPublic ? 'Public bucket' : 'Private bucket'} ·{' '}
+                            {b.hasBackupPolicy ? 'Đã có policy sao lưu' : 'Bucket mới tự động phát hiện'}
+                          </p>
+                        </div>
+                        <div className="text-right font-mono-num text-slate-700 dark:text-slate-300">
+                          <p>{b.fileCount} tệp</p>
+                          <p className="text-[11px] text-slate-500">{formatSyncBytes(b.totalBytes)}</p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Republish History & Sync Errors */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <History className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  <span>Lịch sử các lần Republish</span>
+                </h3>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-72 overflow-y-auto">
+                  {!syncOverview || syncOverview.republishHistory.length === 0 ? (
+                    <p className="py-6 text-center text-xs text-slate-500">
+                      Chưa có lịch sử lần Republish nào được ghi nhận.
+                    </p>
+                  ) : (
+                    syncOverview.republishHistory.map((run) => {
+                      const meta = SYNC_STATUS_META[run.status] || SYNC_STATUS_META.completed;
+                      return (
+                        <div key={run.id} className="py-2.5 space-y-1 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                              {run.previousVersion ? `${run.previousVersion} → ` : ''}
+                              {run.targetVersion}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold ${meta.badgeClass}`}>
+                              {meta.label}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {run.tablesBackedUp} bảng ({run.totalRows} dòng) · {run.filesBackedUp} tệp ·{' '}
+                            {formatViDateTime(run.completedAt || run.startedAt)}
+                          </p>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+                  <span>Lịch sử lỗi đồng bộ</span>
+                </h3>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-72 overflow-y-auto">
+                  {!syncOverview || syncOverview.syncErrors.length === 0 ? (
+                    <p className="py-6 text-center text-xs text-emerald-600 dark:text-emerald-400">
+                      Không có lỗi đồng bộ nào được ghi nhận.
+                    </p>
+                  ) : (
+                    syncOverview.syncErrors.map((err) => (
+                      <div key={err.id} className="py-2.5 space-y-1 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-semibold text-rose-600 dark:text-rose-400">
+                            {err.stage}
+                          </span>
+                          <span className="font-mono-num text-[11px] text-slate-400">
+                            {formatViDateTime(err.occurredAt)}
+                          </span>
+                        </div>
+                        <p className="text-slate-600 dark:text-slate-300">{err.message}</p>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          </motion.div>
+        )}
+
+        {/* Tab 6: Audit Logs */}
         {tab === 'audit' && (
           <motion.div
             key="admin-tab-audit"

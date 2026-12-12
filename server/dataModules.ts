@@ -1,5 +1,3 @@
-import fs from 'fs';
-import path from 'path';
 import type {
   Announcement,
   AnnouncementCategory,
@@ -24,8 +22,164 @@ import type {
   UserPreferences,
   UserRole,
 } from '../src/types.ts';
-import { store } from './store.ts';
+import { listDmStreaksForUser } from './dmStreakService.ts';
+import { getLocalFallbackBackend } from './localFallback.ts';
 import { getSupabaseAdmin, getSupabasePublic, toSupabaseAuthEmail } from './supabase.ts';
+
+function assertNoDbError(
+  error: { message?: string } | null | undefined,
+  fallbackMessage: string
+): void {
+  if (error) {
+    throw new Error(error.message || fallbackMessage);
+  }
+}
+
+function assertOptimisticTimestamp(
+  existingUpdatedAt: string | null | undefined,
+  existingCreatedAt: string | undefined,
+  expectedUpdatedAt?: string
+): void {
+  if (!expectedUpdatedAt) return;
+  const expectedMs = Date.parse(expectedUpdatedAt);
+  const currentRaw = existingUpdatedAt || existingCreatedAt;
+  if (!Number.isFinite(expectedMs) || !currentRaw) return;
+  const currentMs = Date.parse(currentRaw);
+  if (Number.isFinite(currentMs) && currentMs > expectedMs) {
+    throw Object.assign(
+      new Error(
+        'Dữ liệu đã được cập nhật mới hơn từ thiết bị hoặc thành viên khác. Vui lòng tải lại bản mới nhất trước khi lưu.'
+      ),
+      {
+        status: 409,
+        code: 'CONFLICT_STALE_DATA',
+        latestUpdatedAt: currentRaw,
+      }
+    );
+  }
+}
+
+const SIGNED_URL_CACHE = new Map<string, { url: string; expiresAt: number }>();
+const SIGNED_URL_TTL_SECONDS = 60 * 60 * 24 * 7;
+const SIGNED_URL_CACHE_MS = 1000 * 60 * 5;
+
+export function extractStorageRef(
+  input?: string | null
+): { bucket: 'uploads' | 'private-attachments'; objectPath: string } | null {
+  if (!input || typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith('uploads:')) {
+    const objectPath = trimmed.slice('uploads:'.length).replace(/^\/+/, '');
+    return objectPath ? { bucket: 'uploads', objectPath } : null;
+  }
+  if (trimmed.startsWith('private-attachments:')) {
+    const objectPath = trimmed.slice('private-attachments:'.length).replace(/^\/+/, '');
+    return objectPath ? { bucket: 'private-attachments', objectPath } : null;
+  }
+
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+    try {
+      const parsed = new URL(trimmed);
+      const match = parsed.pathname.match(
+        /\/storage\/v1\/object\/(?:sign|public|authenticated)\/(uploads|private-attachments)\/(.+)$/
+      );
+      if (match) {
+        const bucket = match[1] as 'uploads' | 'private-attachments';
+        const objectPath = decodeURIComponent(match[2]).replace(/^\/+/, '');
+        if (objectPath) return { bucket, objectPath };
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function resolveStorageSignedOrPublicUrl(
+  rawUrl?: string | null,
+  rawStoragePath?: string | null
+): Promise<{ url?: string; storagePath?: string }> {
+  const ref = extractStorageRef(rawStoragePath) || extractStorageRef(rawUrl);
+  if (!ref) {
+    return {
+      url: rawUrl || undefined,
+      storagePath: rawStoragePath || undefined,
+    };
+  }
+
+  const normalizedPath = `${ref.bucket}:${ref.objectPath}`;
+  if (ref.bucket === 'uploads') {
+    const admin = getSupabaseAdmin();
+    const { data } = admin.storage.from('uploads').getPublicUrl(ref.objectPath);
+    return {
+      url: data?.publicUrl || rawUrl || undefined,
+      storagePath: normalizedPath,
+    };
+  }
+
+  const now = Date.now();
+  const cached = SIGNED_URL_CACHE.get(normalizedPath);
+  if (cached && cached.expiresAt > now) {
+    return {
+      url: cached.url,
+      storagePath: normalizedPath,
+    };
+  }
+
+  const admin = getSupabaseAdmin();
+  const { data, error } = await admin.storage
+    .from(ref.bucket)
+    .createSignedUrl(ref.objectPath, SIGNED_URL_TTL_SECONDS);
+  if (!error && data?.signedUrl) {
+    SIGNED_URL_CACHE.set(normalizedPath, {
+      url: data.signedUrl,
+      expiresAt: now + SIGNED_URL_CACHE_MS,
+    });
+    return {
+      url: data.signedUrl,
+      storagePath: normalizedPath,
+    };
+  }
+
+  return {
+    url: rawUrl || undefined,
+    storagePath: normalizedPath,
+  };
+}
+
+async function resolveMessageAttachment(
+  attachment: ChatAttachment | null | undefined
+): Promise<ChatAttachment | undefined> {
+  if (!attachment) return undefined;
+  if (attachment.kind === 'pinterest_gif') {
+    return attachment;
+  }
+
+  const resolvedMain = await resolveStorageSignedOrPublicUrl(
+    attachment.url,
+    attachment.storagePath
+  );
+  let resolvedPosterUrl = attachment.posterUrl;
+  let resolvedPosterStoragePath = attachment.posterStoragePath;
+  if (attachment.posterUrl || attachment.posterStoragePath) {
+    const posterRes = await resolveStorageSignedOrPublicUrl(
+      attachment.posterUrl,
+      attachment.posterStoragePath
+    );
+    resolvedPosterUrl = posterRes.url;
+    resolvedPosterStoragePath = posterRes.storagePath;
+  }
+
+  return {
+    ...attachment,
+    url: resolvedMain.url || attachment.url,
+    ...(resolvedMain.storagePath ? { storagePath: resolvedMain.storagePath } : {}),
+    ...(resolvedPosterUrl ? { posterUrl: resolvedPosterUrl } : {}),
+    ...(resolvedPosterStoragePath ? { posterStoragePath: resolvedPosterStoragePath } : {}),
+  };
+}
 
 interface ProfileRow {
   id: string;
@@ -65,6 +219,7 @@ interface MemberRow {
   email: string | null;
   is_leader: boolean;
   joined_at: string;
+  updated_at?: string | null;
 }
 
 interface AnnouncementRow {
@@ -93,6 +248,7 @@ interface PostRow {
   status: 'approved' | 'hidden';
   reactions: { like?: string[]; heart?: string[]; clap?: string[] } | null;
   created_at: string;
+  updated_at?: string | null;
 }
 
 interface PostCommentRow {
@@ -122,6 +278,7 @@ interface DocumentRow {
   author_system_role: UserRole;
   downloads: number;
   created_at: string;
+  updated_at?: string | null;
 }
 
 interface GalleryRow {
@@ -133,6 +290,7 @@ interface GalleryRow {
   photographer: string;
   author_id: string | null;
   captured_at: string;
+  updated_at?: string | null;
 }
 
 interface DirectMessageRow {
@@ -179,6 +337,7 @@ function mapMemberRow(row: MemberRow): MemberProfile {
     avatarUrl: row.avatar_url || undefined,
     joinedAt: row.joined_at,
     isLeader: Boolean(row.is_leader),
+    updatedAt: row.updated_at || undefined,
   };
 }
 
@@ -214,6 +373,7 @@ function mapDocumentRow(row: DocumentRow): StudyDocument {
     authorSystemRole: row.author_system_role,
     downloads: row.downloads,
     createdAt: row.created_at,
+    updatedAt: row.updated_at || undefined,
   };
 }
 
@@ -226,6 +386,7 @@ function mapGalleryRow(row: GalleryRow): GalleryItem {
     imageUrl: row.image_url,
     photographer: row.photographer,
     capturedAt: row.captured_at,
+    updatedAt: row.updated_at || undefined,
   };
 }
 
@@ -333,6 +494,7 @@ function assemblePosts(
       imageUrl: p.image_url || undefined,
       imageCaption: p.image_caption || undefined,
       createdAt: p.created_at,
+      updatedAt: p.updated_at || undefined,
       status: p.status,
       reactions: {
         like: Array.isArray(reactions.like) ? reactions.like : [],
@@ -371,7 +533,7 @@ export async function appendSupabaseAuditLog(entry: {
   details: string;
 }) {
   const admin = getSupabaseAdmin();
-  await admin.from('audit_logs').insert({
+  const { error } = await admin.from('audit_logs').insert({
     actor_id: entry.actorId,
     actor_name: entry.actorName,
     actor_role: entry.actorRole,
@@ -381,6 +543,9 @@ export async function appendSupabaseAuditLog(entry: {
     target_name: entry.targetName || null,
     details: entry.details,
   });
+  if (error) {
+    console.error('[TO3_AUDIT] Không thể ghi nhật ký Supabase:', error.message);
+  }
 }
 
 export const supabaseData = {
@@ -391,13 +556,58 @@ export const supabaseData = {
       .select('*')
       .eq('id', userId)
       .maybeSingle<ProfileRow>();
-    if (error || !profile) return null;
+    assertNoDbError(error, 'Không thể tải hồ sơ người dùng.');
+    if (!profile) return null;
 
-    const { data: member } = await admin
+    let { data: member, error: memberErr } = await admin
       .from('members')
       .select('id')
       .eq('user_id', userId)
       .maybeSingle<{ id: string }>();
+    assertNoDbError(memberErr, 'Không thể kiểm tra hồ sơ thành viên liên kết.');
+
+    // Self-heal missing members link for orphaned profile rows (without overwriting existing data)
+    if (!member) {
+      if (profile.student_code) {
+        const { data: byCode } = await admin
+          .from('members')
+          .select('id, user_id')
+          .eq('student_code', profile.student_code)
+          .maybeSingle<{ id: string; user_id: string | null }>();
+        if (byCode && !byCode.user_id) {
+          await admin.from('members').update({ user_id: userId }).eq('id', byCode.id);
+          member = { id: byCode.id };
+        }
+      }
+      if (!member) {
+        const fallbackCode =
+          profile.student_code || `8C-AUTO-${userId.slice(0, 6).toUpperCase()}`;
+        const { data: createdMember } = await admin
+          .from('members')
+          .insert({
+            user_id: userId,
+            name: profile.name,
+            role: profile.role_title || 'Thành viên Tổ 3',
+            system_role: profile.role,
+            student_code: fallbackCode,
+            subjects: Array.isArray(profile.subjects) ? profile.subjects : ['Toán học', 'Ngữ văn'],
+            bio: profile.bio || 'Thành viên Tổ 3 lớp 8C.',
+            motto: profile.motto || 'Đoàn kết – Chủ động – Sáng tạo cùng Tổ 3.',
+            achievements: Array.isArray(profile.achievements)
+              ? profile.achievements
+              : ['Thành viên Tổ 3'],
+            accent_color: profile.accent_color || 'blue',
+            avatar_url: profile.avatar_url || null,
+            email: profile.email.endsWith('@users.to3-8c.local') ? null : profile.email,
+            is_leader: profile.role === 'leader',
+          })
+          .select('id')
+          .maybeSingle<{ id: string }>();
+        if (createdMember) {
+          member = createdMember;
+        }
+      }
+    }
 
     return profileToAuthUser(profile, member?.id);
   },
@@ -407,7 +617,11 @@ export const supabaseData = {
     const trimmed = identifier.trim();
     const lower = trimmed.toLowerCase();
 
-    const { data: allProfiles } = await admin.from('profiles').select('*').returns<ProfileRow[]>();
+    const { data: allProfiles, error } = await admin
+      .from('profiles')
+      .select('*')
+      .returns<ProfileRow[]>();
+    assertNoDbError(error, 'Không thể truy vấn danh sách tài khoản.');
     if (!allProfiles) return null;
 
     return (
@@ -423,10 +637,11 @@ export const supabaseData = {
 
   async hasAdminProfile(): Promise<boolean> {
     const admin = getSupabaseAdmin();
-    const { count } = await admin
+    const { count, error } = await admin
       .from('profiles')
       .select('id', { count: 'exact', head: true })
       .eq('role', 'admin');
+    assertNoDbError(error, 'Không thể kiểm tra tài khoản Quản trị viên.');
     return (count || 0) > 0;
   },
 
@@ -459,50 +674,59 @@ export const supabaseData = {
     }
 
     const userId = createdAuth.user.id;
-    const { count: memberCount } = await admin
-      .from('members')
-      .select('id', { count: 'exact', head: true });
-    const codeNum = String((memberCount || 0) + 1).padStart(2, '0');
-    const studentCode = `8C-03${codeNum}-${userId.slice(0, 4).toUpperCase()}`;
-    const colors = ['blue', 'indigo', 'sky'] as const;
-    const accentColor = colors[(memberCount || 0) % colors.length];
+    let createdMemberId: string | undefined;
+    try {
+      const { count: memberCount } = await admin
+        .from('members')
+        .select('id', { count: 'exact', head: true });
+      const codeNum = String((memberCount || 0) + 1).padStart(2, '0');
+      const studentCode = `8C-03${codeNum}-${userId.slice(0, 4).toUpperCase()}`;
+      const colors = ['blue', 'indigo', 'sky'] as const;
+      const accentColor = colors[(memberCount || 0) % colors.length];
 
-    // Upsert profile (role strictly forced to 'member')
-    await admin.from('profiles').upsert({
-      id: userId,
-      username,
-      email: authEmail,
-      name: params.name,
-      role: 'member',
-      locked: false,
-      role_title: params.roleTitle,
-      student_code: studentCode,
-      subjects: ['Toán học', 'Ngữ văn'],
-      bio: 'Thành viên Tổ 3 lớp 8C.',
-      motto: params.motto,
-      achievements: ['Thành viên tích cực Tổ 3'],
-      accent_color: accentColor,
-      is_leader: false,
-    });
-
-    const { data: createdMember } = await admin
-      .from('members')
-      .insert({
-        user_id: userId,
+      // Upsert profile (role strictly forced to 'member')
+      const { error: profileErr } = await admin.from('profiles').upsert({
+        id: userId,
+        username,
+        email: authEmail,
         name: params.name,
-        role: params.roleTitle,
-        system_role: 'member',
+        role: 'member',
+        locked: false,
+        role_title: params.roleTitle,
         student_code: studentCode,
         subjects: ['Toán học', 'Ngữ văn'],
         bio: 'Thành viên Tổ 3 lớp 8C.',
         motto: params.motto,
         achievements: ['Thành viên tích cực Tổ 3'],
         accent_color: accentColor,
-        email: authEmail.endsWith('@users.to3-8c.local') ? null : authEmail,
         is_leader: false,
-      })
-      .select('id')
-      .single<{ id: string }>();
+      });
+      assertNoDbError(profileErr, 'Không thể khởi tạo hồ sơ tài khoản.');
+
+      const { data: createdMember, error: memberErr } = await admin
+        .from('members')
+        .insert({
+          user_id: userId,
+          name: params.name,
+          role: params.roleTitle,
+          system_role: 'member',
+          student_code: studentCode,
+          subjects: ['Toán học', 'Ngữ văn'],
+          bio: 'Thành viên Tổ 3 lớp 8C.',
+          motto: params.motto,
+          achievements: ['Thành viên tích cực Tổ 3'],
+          accent_color: accentColor,
+          email: authEmail.endsWith('@users.to3-8c.local') ? null : authEmail,
+          is_leader: false,
+        })
+        .select('id')
+        .single<{ id: string }>();
+      assertNoDbError(memberErr, 'Không thể khởi tạo hồ sơ thành viên.');
+      createdMemberId = createdMember?.id;
+    } catch (setupErr) {
+      await admin.auth.admin.deleteUser(userId).catch(() => {});
+      throw setupErr;
+    }
 
     const { data: signedIn, error: signInErr } = await pub.auth.signInWithPassword({
       email: authEmail,
@@ -520,7 +744,7 @@ export const supabaseData = {
         username,
         email: authEmail.endsWith('@users.to3-8c.local') ? '' : authEmail,
         role: 'member',
-        memberId: createdMember?.id,
+        memberId: createdMemberId,
       },
       token: signedIn.session.access_token,
       refreshToken: signedIn.session.refresh_token,
@@ -596,42 +820,50 @@ export const supabaseData = {
 
     const userId = createdAuth.user.id;
     const studentCode = `8C-ADMIN-${userId.slice(0, 4).toUpperCase()}`;
-
-    await admin.from('profiles').upsert({
-      id: userId,
-      username,
-      email: authEmail,
-      name: params.name,
-      role: 'admin',
-      locked: false,
-      role_title: 'Quản trị viên Hệ thống',
-      student_code: studentCode,
-      subjects: ['Tin học', 'Quản trị'],
-      bio: 'Quản trị viên hệ thống cổng thông tin TỔ 3 CONNECT lớp 8C.',
-      motto: 'An toàn, minh bạch và gắn kết tập thể Tổ 3.',
-      achievements: ['Quản trị viên TỔ 3 CONNECT'],
-      accent_color: 'indigo',
-      is_leader: false,
-    });
-
-    const { data: memberRow } = await admin
-      .from('members')
-      .insert({
-        user_id: userId,
+    let createdMemberId: string | undefined;
+    try {
+      const { error: profErr } = await admin.from('profiles').upsert({
+        id: userId,
+        username,
+        email: authEmail,
         name: params.name,
-        role: 'Quản trị viên Hệ thống',
-        system_role: 'admin',
+        role: 'admin',
+        locked: false,
+        role_title: 'Quản trị viên Hệ thống',
         student_code: studentCode,
         subjects: ['Tin học', 'Quản trị'],
         bio: 'Quản trị viên hệ thống cổng thông tin TỔ 3 CONNECT lớp 8C.',
         motto: 'An toàn, minh bạch và gắn kết tập thể Tổ 3.',
         achievements: ['Quản trị viên TỔ 3 CONNECT'],
         accent_color: 'indigo',
-        email: authEmail.endsWith('@users.to3-8c.local') ? null : authEmail,
         is_leader: false,
-      })
-      .select('id')
-      .single<{ id: string }>();
+      });
+      assertNoDbError(profErr, 'Không thể khởi tạo hồ sơ Quản trị viên.');
+
+      const { data: memberRow, error: memErr } = await admin
+        .from('members')
+        .insert({
+          user_id: userId,
+          name: params.name,
+          role: 'Quản trị viên Hệ thống',
+          system_role: 'admin',
+          student_code: studentCode,
+          subjects: ['Tin học', 'Quản trị'],
+          bio: 'Quản trị viên hệ thống cổng thông tin TỔ 3 CONNECT lớp 8C.',
+          motto: 'An toàn, minh bạch và gắn kết tập thể Tổ 3.',
+          achievements: ['Quản trị viên TỔ 3 CONNECT'],
+          accent_color: 'indigo',
+          email: authEmail.endsWith('@users.to3-8c.local') ? null : authEmail,
+          is_leader: false,
+        })
+        .select('id')
+        .single<{ id: string }>();
+      assertNoDbError(memErr, 'Không thể khởi tạo hồ sơ thành viên Quản trị viên.');
+      createdMemberId = memberRow?.id;
+    } catch (setupErr) {
+      await admin.auth.admin.deleteUser(userId).catch(() => {});
+      throw setupErr;
+    }
 
     await appendSupabaseAuditLog({
       actorId: userId,
@@ -659,7 +891,7 @@ export const supabaseData = {
         username,
         email: authEmail.endsWith('@users.to3-8c.local') ? '' : authEmail,
         role: 'admin',
-        memberId: memberRow?.id,
+        memberId: createdMemberId,
       },
       token: signedIn.session.access_token,
       refreshToken: signedIn.session.refresh_token,
@@ -668,15 +900,19 @@ export const supabaseData = {
 
   async listManagedUsers(): Promise<ManagedUserAccount[]> {
     const admin = getSupabaseAdmin();
-    const { data: profiles } = await admin
-      .from('profiles')
-      .select('*')
-      .order('created_at', { ascending: true })
-      .returns<ProfileRow[]>();
-    const { data: members } = await admin
-      .from('members')
-      .select('id, user_id, role, student_code')
-      .returns<Array<{ id: string; user_id: string | null; role: string; student_code: string }>>();
+    const [{ data: profiles, error: profErr }, { data: members, error: memErr }] = await Promise.all([
+      admin
+        .from('profiles')
+        .select('*')
+        .order('created_at', { ascending: true })
+        .returns<ProfileRow[]>(),
+      admin
+        .from('members')
+        .select('id, user_id, role, student_code')
+        .returns<Array<{ id: string; user_id: string | null; role: string; student_code: string }>>(),
+    ]);
+    assertNoDbError(profErr, 'Không thể tải danh sách tài khoản.');
+    assertNoDbError(memErr, 'Không thể tải liên kết hồ sơ thành viên.');
 
     const memberByUser = new Map((members || []).filter((m) => m.user_id).map((m) => [m.user_id!, m]));
     return (profiles || []).map((p) => {
@@ -724,48 +960,58 @@ export const supabaseData = {
     }
 
     const userId = createdAuth.user.id;
-    const { count: memberCount } = await admin
-      .from('members')
-      .select('id', { count: 'exact', head: true });
-    const codeNum = String((memberCount || 0) + 1).padStart(2, '0');
-    const studentCode = `8C-03${codeNum}-${userId.slice(0, 4).toUpperCase()}`;
-    const accentColor = params.role === 'leader' ? 'violet' : 'blue';
+    let studentCode = '';
+    let createdMemberId: string | undefined;
+    try {
+      const { count: memberCount } = await admin
+        .from('members')
+        .select('id', { count: 'exact', head: true });
+      const codeNum = String((memberCount || 0) + 1).padStart(2, '0');
+      studentCode = `8C-03${codeNum}-${userId.slice(0, 4).toUpperCase()}`;
+      const accentColor = params.role === 'leader' ? 'violet' : 'blue';
 
-    await admin.from('profiles').upsert({
-      id: userId,
-      username,
-      email: authEmail,
-      name: params.name,
-      role: params.role,
-      locked: false,
-      role_title: params.roleTitle,
-      student_code: studentCode,
-      subjects: params.role === 'leader' ? ['Ngữ văn', 'Tiếng Anh'] : ['Toán học', 'Tin học'],
-      bio: `${params.roleTitle} lớp 8C.`,
-      motto: 'Đoàn kết – Chủ động – Sáng tạo cùng Tổ 3.',
-      achievements: [params.role === 'leader' ? 'Tổ trưởng Tổ 3' : 'Thành viên Tổ 3'],
-      accent_color: accentColor,
-      is_leader: params.role === 'leader',
-    });
-
-    const { data: memberRow } = await admin
-      .from('members')
-      .insert({
-        user_id: userId,
+      const { error: profErr } = await admin.from('profiles').upsert({
+        id: userId,
+        username,
+        email: authEmail,
         name: params.name,
-        role: params.roleTitle,
-        system_role: params.role,
+        role: params.role,
+        locked: false,
+        role_title: params.roleTitle,
         student_code: studentCode,
         subjects: params.role === 'leader' ? ['Ngữ văn', 'Tiếng Anh'] : ['Toán học', 'Tin học'],
         bio: `${params.roleTitle} lớp 8C.`,
         motto: 'Đoàn kết – Chủ động – Sáng tạo cùng Tổ 3.',
         achievements: [params.role === 'leader' ? 'Tổ trưởng Tổ 3' : 'Thành viên Tổ 3'],
         accent_color: accentColor,
-        email: authEmail.endsWith('@users.to3-8c.local') ? null : authEmail,
         is_leader: params.role === 'leader',
-      })
-      .select('id')
-      .single<{ id: string }>();
+      });
+      assertNoDbError(profErr, 'Không thể khởi tạo hồ sơ tài khoản mới.');
+
+      const { data: memberRow, error: memErr } = await admin
+        .from('members')
+        .insert({
+          user_id: userId,
+          name: params.name,
+          role: params.roleTitle,
+          system_role: params.role,
+          student_code: studentCode,
+          subjects: params.role === 'leader' ? ['Ngữ văn', 'Tiếng Anh'] : ['Toán học', 'Tin học'],
+          bio: `${params.roleTitle} lớp 8C.`,
+          motto: 'Đoàn kết – Chủ động – Sáng tạo cùng Tổ 3.',
+          achievements: [params.role === 'leader' ? 'Tổ trưởng Tổ 3' : 'Thành viên Tổ 3'],
+          accent_color: accentColor,
+          email: authEmail.endsWith('@users.to3-8c.local') ? null : authEmail,
+          is_leader: params.role === 'leader',
+        })
+        .select('id')
+        .single<{ id: string }>();
+      assertNoDbError(memErr, 'Không thể khởi tạo hồ sơ thành viên mới.');
+      createdMemberId = memberRow?.id;
+    } catch (setupErr) {
+      await admin.auth.admin.deleteUser(userId).catch(() => {});
+      throw setupErr;
+    }
 
     await appendSupabaseAuditLog({
       actorId: params.actor.id,
@@ -785,7 +1031,7 @@ export const supabaseData = {
       email: authEmail.endsWith('@users.to3-8c.local') ? '' : authEmail,
       role: params.role,
       locked: false,
-      memberId: memberRow?.id,
+      memberId: createdMemberId,
       roleTitle: params.roleTitle,
       studentCode,
       createdAt: new Date().toISOString(),
@@ -880,7 +1126,11 @@ export const supabaseData = {
     if (!updated.email.endsWith('@users.to3-8c.local')) {
       memberUpdates.email = updated.email;
     }
-    await admin.from('members').update(memberUpdates).eq('user_id', updated.id);
+    const { error: memUpdErr } = await admin
+      .from('members')
+      .update(memberUpdates)
+      .eq('user_id', updated.id);
+    assertNoDbError(memUpdErr, 'Không thể đồng bộ hồ sơ thành viên.');
 
     const roleChanged = previousRole !== updated.role;
     await appendSupabaseAuditLog({
@@ -936,14 +1186,16 @@ export const supabaseData = {
       throw Object.assign(new Error('Không thể khóa tài khoản Quản trị viên.'), { status: 403 });
     }
 
-    await admin.auth.admin.updateUserById(target.id, {
+    const { error: banErr } = await admin.auth.admin.updateUserById(target.id, {
       ban_duration: params.locked ? '876000h' : 'none',
     });
+    assertNoDbError(banErr, 'Không thể cập nhật trạng thái khóa trên Supabase Auth.');
 
-    await admin
+    const { error: lockErr } = await admin
       .from('profiles')
       .update({ locked: params.locked, updated_at: new Date().toISOString() })
       .eq('id', target.id);
+    assertNoDbError(lockErr, 'Không thể cập nhật trạng thái khóa hồ sơ.');
 
     await appendSupabaseAuditLog({
       actorId: params.actor.id,
@@ -1126,12 +1378,13 @@ export const supabaseData = {
 
   async listAuditLogs(): Promise<AuditLogEntry[]> {
     const admin = getSupabaseAdmin();
-    const { data } = await admin
+    const { data, error } = await admin
       .from('audit_logs')
       .select('*')
       .order('created_at', { ascending: false })
       .limit(500)
       .returns<AuditLogRow[]>();
+    assertNoDbError(error, 'Không thể tải nhật ký hoạt động.');
     return (data || []).map(mapAuditRow);
   },
 
@@ -1148,6 +1401,14 @@ export const supabaseData = {
         admin.from('profiles').select('id', { count: 'exact', head: true }),
         admin.from('audit_logs').select('id', { count: 'exact', head: true }),
       ]);
+
+    assertNoDbError(membersRes.error, 'Không thể thống kê thành viên.');
+    assertNoDbError(annsRes.error, 'Không thể thống kê thông báo.');
+    assertNoDbError(postsRes.error, 'Không thể thống kê bài viết.');
+    assertNoDbError(commentsRes.error, 'Không thể thống kê bình luận.');
+    assertNoDbError(docsRes.error, 'Không thể thống kê tài liệu.');
+    assertNoDbError(galleryRes.error, 'Không thể thống kê thư viện ảnh.');
+    assertNoDbError(usersRes.error, 'Không thể thống kê tài khoản.');
 
     const anns = (annsRes.data || []) as Array<{ is_pinned: boolean }>;
     const docs = (docsRes.data || []) as Array<{ downloads: number }>;
@@ -1177,7 +1438,8 @@ export const supabaseData = {
       const from = Math.max(0, options.offset || 0);
       query = query.range(from, from + options.limit - 1);
     }
-    const { data } = await query.returns<AnnouncementRow[]>();
+    const { data, error } = await query.returns<AnnouncementRow[]>();
+    assertNoDbError(error, 'Không thể tải danh sách thông báo.');
     return (data || []).map(mapAnnouncementRow);
   },
 
@@ -1239,13 +1501,15 @@ export const supabaseData = {
     category?: AnnouncementCategory;
     isPinned?: boolean;
     isImportant?: boolean;
+    expectedUpdatedAt?: string;
   }): Promise<Announcement> {
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin
+    const { data: existing, error: findErr } = await admin
       .from('announcements')
       .select('*')
       .eq('id', params.id)
       .maybeSingle<AnnouncementRow>();
+    assertNoDbError(findErr, 'Không thể kiểm tra thông báo.');
     if (!existing) throw Object.assign(new Error('Không tìm thấy thông báo.'), { status: 404 });
 
     if (params.actor.role === 'leader' && existing.author_id !== params.actor.id) {
@@ -1254,6 +1518,7 @@ export const supabaseData = {
         { status: 403 }
       );
     }
+    assertOptimisticTimestamp(existing.updated_at, existing.created_at, params.expectedUpdatedAt);
 
     const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
     if (params.title) updates.title = params.title;
@@ -1285,11 +1550,12 @@ export const supabaseData = {
 
   async deleteAnnouncement(params: { actor: AuthUser; id: string }) {
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin
+    const { data: existing, error: findErr } = await admin
       .from('announcements')
       .select('*')
       .eq('id', params.id)
       .maybeSingle<AnnouncementRow>();
+    assertNoDbError(findErr, 'Không thể kiểm tra thông báo cần xóa.');
     if (!existing) throw Object.assign(new Error('Không tìm thấy thông báo.'), { status: 404 });
 
     if (params.actor.role === 'leader' && existing.author_id !== params.actor.id) {
@@ -1298,7 +1564,8 @@ export const supabaseData = {
       });
     }
 
-    await admin.from('announcements').delete().eq('id', params.id);
+    const { error: delErr } = await admin.from('announcements').delete().eq('id', params.id);
+    assertNoDbError(delErr, 'Không thể xóa thông báo.');
     await appendSupabaseAuditLog({
       actorId: params.actor.id,
       actorName: params.actor.name,
@@ -1314,11 +1581,12 @@ export const supabaseData = {
   // Posts & Comments
   async getAvatarMap(): Promise<Map<string, string>> {
     const admin = getSupabaseAdmin();
-    const { data } = await admin
+    const { data, error } = await admin
       .from('profiles')
       .select('id, avatar_url')
       .not('avatar_url', 'is', null)
       .returns<Array<{ id: string; avatar_url: string | null }>>();
+    assertNoDbError(error, 'Không thể tải ảnh đại diện thành viên.');
     const map = new Map<string, string>();
     for (const r of data || []) {
       if (r.avatar_url) map.set(r.id, r.avatar_url);
@@ -1339,38 +1607,42 @@ export const supabaseData = {
       const from = Math.max(0, options.offset || 0);
       query = query.range(from, from + options.limit - 1);
     }
-    const [{ data: postRows }, avatarMap] = await Promise.all([
+    const [{ data: postRows, error: postErr }, avatarMap] = await Promise.all([
       query.returns<PostRow[]>(),
       this.getAvatarMap(),
     ]);
+    assertNoDbError(postErr, 'Không thể tải danh sách bài viết.');
     const posts = postRows || [];
     if (posts.length === 0) return [];
 
     const postIds = posts.map((p) => p.id);
-    const { data: commentRows } = await admin
+    const { data: commentRows, error: commentErr } = await admin
       .from('post_comments')
       .select('*')
       .in('post_id', postIds)
       .order('created_at', { ascending: true })
       .returns<PostCommentRow[]>();
+    assertNoDbError(commentErr, 'Không thể tải bình luận bài viết.');
 
     return assemblePosts(posts, commentRows || [], avatarMap);
   },
 
   async getPostById(postId: string): Promise<Post | null> {
     const admin = getSupabaseAdmin();
-    const [{ data: postRow }, avatarMap] = await Promise.all([
+    const [{ data: postRow, error: postErr }, avatarMap] = await Promise.all([
       admin.from('posts').select('*').eq('id', postId).maybeSingle<PostRow>(),
       this.getAvatarMap(),
     ]);
+    assertNoDbError(postErr, 'Không thể tải chi tiết bài viết.');
     if (!postRow) return null;
 
-    const { data: commentRows } = await admin
+    const { data: commentRows, error: commentErr } = await admin
       .from('post_comments')
       .select('*')
       .eq('post_id', postId)
       .order('created_at', { ascending: true })
       .returns<PostCommentRow[]>();
+    assertNoDbError(commentErr, 'Không thể tải bình luận bài viết.');
 
     return assemblePosts([postRow], commentRows || [], avatarMap)[0] || null;
   },
@@ -1430,31 +1702,43 @@ export const supabaseData = {
     return assemblePosts([post], [], avatarMap)[0];
   },
 
-  async updatePostContent(params: { actor: AuthUser; id: string; content: string }): Promise<Post> {
+  async updatePostContent(params: {
+    actor: AuthUser;
+    id: string;
+    content: string;
+    expectedUpdatedAt?: string;
+  }): Promise<Post> {
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin
+    const { data: existing, error: findErr } = await admin
       .from('posts')
-      .select('author_id')
+      .select('author_id, created_at, updated_at')
       .eq('id', params.id)
-      .maybeSingle<{ author_id: string }>();
+      .maybeSingle<{ author_id: string; created_at: string; updated_at?: string | null }>();
+    assertNoDbError(findErr, 'Không thể kiểm tra bài viết.');
     if (!existing) throw Object.assign(new Error('Không tìm thấy bài viết.'), { status: 404 });
     if (existing.author_id !== params.actor.id && params.actor.role !== 'admin') {
       throw Object.assign(new Error('Chỉ tác giả mới có thể chỉnh sửa nội dung bài viết của mình.'), {
         status: 403,
       });
     }
+    assertOptimisticTimestamp(existing.updated_at, existing.created_at, params.expectedUpdatedAt);
 
-    await admin.from('posts').update({ content: params.content }).eq('id', params.id);
+    const { error: updErr } = await admin
+      .from('posts')
+      .update({ content: params.content, updated_at: new Date().toISOString() })
+      .eq('id', params.id);
+    assertNoDbError(updErr, 'Không thể cập nhật nội dung bài viết.');
     return (await this.getPostById(params.id))!;
   },
 
   async togglePostReaction(params: { actorId: string; id: string; type: ReactionType }): Promise<Post> {
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin
+    const { data: existing, error: findErr } = await admin
       .from('posts')
       .select('reactions')
       .eq('id', params.id)
       .maybeSingle<{ reactions: { like?: string[]; heart?: string[]; clap?: string[] } | null }>();
+    assertNoDbError(findErr, 'Không thể kiểm tra bài viết.');
     if (!existing) throw Object.assign(new Error('Không tìm thấy bài viết.'), { status: 404 });
 
     const current = {
@@ -1470,7 +1754,11 @@ export const supabaseData = {
       arr.push(params.actorId);
     }
 
-    await admin.from('posts').update({ reactions: current }).eq('id', params.id);
+    const { error: updErr } = await admin
+      .from('posts')
+      .update({ reactions: current })
+      .eq('id', params.id);
+    assertNoDbError(updErr, 'Không thể cập nhật cảm xúc bài viết.');
     return (await this.getPostById(params.id))!;
   },
 
@@ -1525,7 +1813,7 @@ export const supabaseData = {
           ? 'Tổ trưởng Tổ 3'
           : 'Thành viên Tổ 3');
 
-    await admin.from('post_comments').insert({
+    const { error: insertErr } = await admin.from('post_comments').insert({
       post_id: params.postId,
       parent_comment_id: params.parentCommentId || null,
       author_id: params.actor.id,
@@ -1535,6 +1823,7 @@ export const supabaseData = {
       content: params.content,
       client_request_id: params.clientRequestId || null,
     });
+    assertNoDbError(insertErr, 'Không thể gửi bình luận.');
 
     return (await this.getPostById(params.postId))!;
   },
@@ -1545,11 +1834,12 @@ export const supabaseData = {
     status: 'approved' | 'hidden';
   }): Promise<Post> {
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin
+    const { data: existing, error: findErr } = await admin
       .from('posts')
       .select('*')
       .eq('id', params.id)
       .maybeSingle<PostRow>();
+    assertNoDbError(findErr, 'Không thể kiểm tra bài viết.');
     if (!existing) throw Object.assign(new Error('Không tìm thấy bài viết.'), { status: 404 });
 
     if (params.actor.role === 'leader' && existing.author_system_role === 'admin') {
@@ -1558,7 +1848,11 @@ export const supabaseData = {
       });
     }
 
-    await admin.from('posts').update({ status: params.status }).eq('id', params.id);
+    const { error: updErr } = await admin
+      .from('posts')
+      .update({ status: params.status, updated_at: new Date().toISOString() })
+      .eq('id', params.id);
+    assertNoDbError(updErr, 'Không thể cập nhật trạng thái bài viết.');
     await appendSupabaseAuditLog({
       actorId: params.actor.id,
       actorName: params.actor.name,
@@ -1575,11 +1869,12 @@ export const supabaseData = {
 
   async deletePost(params: { actor: AuthUser; id: string }) {
     const admin = getSupabaseAdmin();
-    const { data: post } = await admin
+    const { data: post, error: findErr } = await admin
       .from('posts')
       .select('*')
       .eq('id', params.id)
       .maybeSingle<PostRow>();
+    assertNoDbError(findErr, 'Không thể kiểm tra bài viết cần xóa.');
     if (!post) throw Object.assign(new Error('Không tìm thấy bài viết.'), { status: 404 });
 
     const isOwner = post.author_id === params.actor.id;
@@ -1593,7 +1888,8 @@ export const supabaseData = {
       });
     }
 
-    await admin.from('posts').delete().eq('id', params.id);
+    const { error: delErr } = await admin.from('posts').delete().eq('id', params.id);
+    assertNoDbError(delErr, 'Không thể xóa bài viết.');
     await appendSupabaseAuditLog({
       actorId: params.actor.id,
       actorName: params.actor.name,
@@ -1608,12 +1904,13 @@ export const supabaseData = {
 
   async deleteComment(params: { actor: AuthUser; postId: string; commentId: string }): Promise<Post> {
     const admin = getSupabaseAdmin();
-    const { data: comment } = await admin
+    const { data: comment, error: findErr } = await admin
       .from('post_comments')
       .select('*')
       .eq('id', params.commentId)
       .eq('post_id', params.postId)
       .maybeSingle<PostCommentRow>();
+    assertNoDbError(findErr, 'Không thể kiểm tra bình luận.');
     if (!comment) throw Object.assign(new Error('Không tìm thấy bình luận.'), { status: 404 });
 
     const isOwner = comment.author_id === params.actor.id;
@@ -1625,7 +1922,8 @@ export const supabaseData = {
       throw Object.assign(new Error('Bạn không có quyền xóa bình luận này.'), { status: 403 });
     }
 
-    await admin.from('post_comments').delete().eq('id', params.commentId);
+    const { error: delErr } = await admin.from('post_comments').delete().eq('id', params.commentId);
+    assertNoDbError(delErr, 'Không thể xóa bình luận.');
     await appendSupabaseAuditLog({
       actorId: params.actor.id,
       actorName: params.actor.name,
@@ -1640,10 +1938,15 @@ export const supabaseData = {
     return (await this.getPostById(params.postId))!;
   },
 
-  // 1-1 Direct Messages (with seen_at read status)
+  // 1-1 Direct Messages (with seen_at read status & fresh signed media URLs)
   async listChatPeers(myId: string): Promise<ChatPeer[]> {
     const admin = getSupabaseAdmin();
-    const [{ data: profiles }, { data: members }, { data: msgs }] = await Promise.all([
+    const [
+      { data: profiles, error: profErr },
+      { data: members, error: memErr },
+      { data: msgs, error: msgErr },
+      streakMap,
+    ] = await Promise.all([
       admin.from('profiles').select('*').eq('locked', false).neq('id', myId).returns<ProfileRow[]>(),
       admin.from('members').select('user_id, role, accent_color').returns<Array<{ user_id: string | null; role: string; accent_color: 'blue' | 'violet' | 'indigo' | 'sky' }>>(),
       admin
@@ -1652,7 +1955,11 @@ export const supabaseData = {
         .or(`sender_id.eq.${myId},receiver_id.eq.${myId}`)
         .order('created_at', { ascending: true })
         .returns<DirectMessageRow[]>(),
+      listDmStreaksForUser(myId),
     ]);
+    assertNoDbError(profErr, 'Không thể tải danh sách thành viên trò chuyện.');
+    assertNoDbError(memErr, 'Không thể tải vai trò thành viên.');
+    assertNoDbError(msgErr, 'Không thể tải lịch sử hội thoại.');
 
     const memberByUser = new Map(
       (members || []).filter((m) => m.user_id).map((m) => [m.user_id!, m])
@@ -1685,11 +1992,17 @@ export const supabaseData = {
         accentColor: member?.accent_color || u.accent_color || (u.role === 'leader' ? 'violet' : 'blue'),
         avatarUrl: u.avatar_url || undefined,
         lastMessage: last
-          ? last.content || (last.attachment ? `[Tệp] ${last.attachment.fileName}` : '')
+          ? last.content ||
+            (last.attachment
+              ? last.attachment.kind === 'pinterest_gif'
+                ? '[GIF Pinterest]'
+                : `[Tệp] ${last.attachment.fileName}`
+              : '')
           : undefined,
         lastMessageAt: last?.created_at,
         unreadCount,
         lastSeenAt: u.last_seen_at || undefined,
+        streak: streakMap.get(u.id),
       };
     });
 
@@ -1742,11 +2055,20 @@ export const supabaseData = {
       query = query.lt('created_at', options.before);
     }
 
-    const { data } = await query.returns<DirectMessageRow[]>();
+    const { data, error } = await query.returns<DirectMessageRow[]>();
+    assertNoDbError(error, 'Không thể tải lịch sử tin nhắn.');
     const rows = data || [];
     const hasMore = rows.length > limit;
     const sliced = rows.slice(0, limit).reverse();
-    const messages = sliced.map(mapMessageRow);
+    const messages = await Promise.all(
+      sliced.map(async (row) => {
+        const mapped = mapMessageRow(row);
+        if (mapped.attachment) {
+          mapped.attachment = await resolveMessageAttachment(mapped.attachment);
+        }
+        return mapped;
+      })
+    );
     return {
       messages,
       hasMore,
@@ -1764,7 +2086,7 @@ export const supabaseData = {
       .eq('receiver_id', myId)
       .is('seen_at', null);
 
-    const { data } = await admin
+    const { data, error } = await admin
       .from('direct_messages')
       .select('*')
       .or(
@@ -1772,13 +2094,22 @@ export const supabaseData = {
       )
       .order('created_at', { ascending: true })
       .returns<DirectMessageRow[]>();
-    return (data || []).map(mapMessageRow);
+    assertNoDbError(error, 'Không thể tải cuộc trò chuyện.');
+    return await Promise.all(
+      (data || []).map(async (row) => {
+        const mapped = mapMessageRow(row);
+        if (mapped.attachment) {
+          mapped.attachment = await resolveMessageAttachment(mapped.attachment);
+        }
+        return mapped;
+      })
+    );
   },
 
   async markMessagesSeen(myId: string, peerId: string): Promise<{ seenAt: string; updatedIds: string[] }> {
     const admin = getSupabaseAdmin();
     const seenAt = new Date().toISOString();
-    const { data } = await admin
+    const { data, error } = await admin
       .from('direct_messages')
       .update({ seen_at: seenAt })
       .eq('sender_id', peerId)
@@ -1786,17 +2117,24 @@ export const supabaseData = {
       .is('seen_at', null)
       .select('id')
       .returns<Array<{ id: string }>>();
+    assertNoDbError(error, 'Không thể cập nhật trạng thái đã xem.');
     return { seenAt, updatedIds: (data || []).map((r) => r.id) };
   },
 
   async getDirectMessageById(id: string): Promise<DirectMessage | null> {
     const admin = getSupabaseAdmin();
-    const { data } = await admin
+    const { data, error } = await admin
       .from('direct_messages')
       .select('*')
       .eq('id', id)
       .maybeSingle<DirectMessageRow>();
-    return data ? mapMessageRow(data) : null;
+    assertNoDbError(error, 'Không thể tải tin nhắn.');
+    if (!data) return null;
+    const mapped = mapMessageRow(data);
+    if (mapped.attachment) {
+      mapped.attachment = await resolveMessageAttachment(mapped.attachment);
+    }
+    return mapped;
   },
 
   async sendDirectMessage(params: {
@@ -1816,7 +2154,13 @@ export const supabaseData = {
         .eq('sender_id', params.sender.id)
         .eq('client_request_id', params.clientRequestId)
         .maybeSingle<DirectMessageRow>();
-      if (dup) return mapMessageRow(dup);
+      if (dup) {
+        const mapped = mapMessageRow(dup);
+        if (mapped.attachment) {
+          mapped.attachment = await resolveMessageAttachment(mapped.attachment);
+        }
+        return mapped;
+      }
     }
 
     const { data: receiver } = await admin
@@ -1828,6 +2172,30 @@ export const supabaseData = {
       throw Object.assign(new Error('Người nhận không tồn tại hoặc đang bị khóa.'), { status: 404 });
     }
 
+    const persistedAttachment = params.attachment
+      ? {
+          ...params.attachment,
+          ...(!params.attachment.storagePath && extractStorageRef(params.attachment.url)
+            ? {
+                storagePath: (() => {
+                  const ref = extractStorageRef(params.attachment.url)!;
+                  return `${ref.bucket}:${ref.objectPath}`;
+                })(),
+              }
+            : {}),
+          ...(!params.attachment.posterStoragePath &&
+          params.attachment.posterUrl &&
+          extractStorageRef(params.attachment.posterUrl)
+            ? {
+                posterStoragePath: (() => {
+                  const ref = extractStorageRef(params.attachment.posterUrl)!;
+                  return `${ref.bucket}:${ref.objectPath}`;
+                })(),
+              }
+            : {}),
+        }
+      : null;
+
     const { data, error } = await admin
       .from('direct_messages')
       .insert({
@@ -1836,7 +2204,7 @@ export const supabaseData = {
         sender_system_role: params.sender.role,
         receiver_id: params.receiverId,
         content: params.content,
-        attachment: params.attachment || null,
+        attachment: persistedAttachment,
         reactions: {},
         reply_to: params.replyTo || null,
         forwarded_from: params.forwardedFrom || null,
@@ -1845,7 +2213,40 @@ export const supabaseData = {
       .select('*')
       .single<DirectMessageRow>();
     if (error || !data) throw new Error(error?.message || 'Không thể gửi tin nhắn.');
-    return mapMessageRow(data);
+    const mapped = mapMessageRow(data);
+    if (mapped.attachment) {
+      mapped.attachment = await resolveMessageAttachment(mapped.attachment);
+    }
+    return mapped;
+  },
+
+  async refreshDirectMessageAttachment(params: {
+    actorId: string;
+    messageId: string;
+  }): Promise<ChatAttachment | null> {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin
+      .from('direct_messages')
+      .select('*')
+      .eq('id', params.messageId)
+      .maybeSingle<DirectMessageRow>();
+    assertNoDbError(error, 'Không thể kiểm tra tệp đính kèm tin nhắn.');
+    if (!data) {
+      throw Object.assign(new Error('Không tìm thấy tin nhắn.'), { status: 404 });
+    }
+    if (data.sender_id !== params.actorId && data.receiver_id !== params.actorId) {
+      throw Object.assign(new Error('Bạn không có quyền truy cập tệp của cuộc trò chuyện này.'), {
+        status: 403,
+      });
+    }
+    if (!data.attachment) return null;
+    // Bypass short cache so caller truly gets a freshly signed URL
+    const mainRef =
+      extractStorageRef(data.attachment.storagePath) || extractStorageRef(data.attachment.url);
+    if (mainRef) {
+      SIGNED_URL_CACHE.delete(`${mainRef.bucket}:${mainRef.objectPath}`);
+    }
+    return (await resolveMessageAttachment(data.attachment)) || null;
   },
 
   async toggleDirectMessageReaction(params: {
@@ -1854,11 +2255,12 @@ export const supabaseData = {
     emoji: string;
   }): Promise<DirectMessage> {
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin
+    const { data: existing, error: findErr } = await admin
       .from('direct_messages')
       .select('*')
       .eq('id', params.messageId)
       .maybeSingle<DirectMessageRow>();
+    assertNoDbError(findErr, 'Không thể kiểm tra tin nhắn.');
     if (!existing) {
       throw Object.assign(new Error('Không tìm thấy tin nhắn.'), { status: 404 });
     }
@@ -1896,17 +2298,22 @@ export const supabaseData = {
     if (error || !updated) {
       throw new Error(error?.message || 'Không thể cập nhật cảm xúc.');
     }
-    return mapMessageRow(updated);
+    const mapped = mapMessageRow(updated);
+    if (mapped.attachment) {
+      mapped.attachment = await resolveMessageAttachment(mapped.attachment);
+    }
+    return mapped;
   },
 
   // Members
   async listMembers(): Promise<MemberProfile[]> {
     const admin = getSupabaseAdmin();
-    const { data } = await admin
+    const { data, error } = await admin
       .from('members')
       .select('*')
       .order('joined_at', { ascending: true })
       .returns<MemberRow[]>();
+    assertNoDbError(error, 'Không thể tải danh sách thành viên.');
     return (data || []).map(mapMemberRow);
   },
 
@@ -1968,13 +2375,15 @@ export const supabaseData = {
     avatarUrl?: string | null;
     accentColor?: 'blue' | 'violet' | 'indigo' | 'sky';
     preferences?: UserPreferences;
+    expectedUpdatedAt?: string;
   }): Promise<MemberProfile> {
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin
+    const { data: existing, error: findErr } = await admin
       .from('members')
       .select('*')
       .eq('id', params.id)
       .maybeSingle<MemberRow>();
+    assertNoDbError(findErr, 'Không thể kiểm tra hồ sơ thành viên.');
     if (!existing) throw Object.assign(new Error('Không tìm thấy thành viên.'), { status: 404 });
 
     const isOwner = existing.user_id === params.actor.id;
@@ -1984,7 +2393,9 @@ export const supabaseData = {
         status: 403,
       });
     }
+    assertOptimisticTimestamp(existing.updated_at, existing.joined_at, params.expectedUpdatedAt);
 
+    const now = new Date().toISOString();
     const updates: Record<string, unknown> = {};
     if (params.name && params.name.trim().length >= 2) updates.name = params.name.trim();
     if (params.role && params.role.trim()) updates.role = params.role.trim();
@@ -2002,6 +2413,7 @@ export const supabaseData = {
 
     let updated: MemberRow = existing;
     if (Object.keys(updates).length > 0) {
+      updates.updated_at = now;
       const { data: memberUpd, error } = await admin
         .from('members')
         .update(updates)
@@ -2014,7 +2426,7 @@ export const supabaseData = {
 
     if (updated.user_id) {
       const profileUpdates: Record<string, unknown> = {
-        updated_at: new Date().toISOString(),
+        updated_at: now,
       };
       if (updates.name) profileUpdates.name = updates.name;
       if (updates.role) profileUpdates.role_title = updates.role;
@@ -2025,7 +2437,11 @@ export const supabaseData = {
       if (updates.accent_color) profileUpdates.accent_color = updates.accent_color;
       if (params.preferences) profileUpdates.preferences = params.preferences;
 
-      await admin.from('profiles').update(profileUpdates).eq('id', updated.user_id);
+      const { error: profUpdErr } = await admin
+        .from('profiles')
+        .update(profileUpdates)
+        .eq('id', updated.user_id);
+      assertNoDbError(profUpdErr, 'Không thể đồng bộ hồ sơ tài khoản.');
 
       // Propagate author name change to posts/comments/announcements so UI stays consistent
       if (updates.name) {
@@ -2064,12 +2480,13 @@ export const supabaseData = {
   // Form Drafts (Auto Save across reloads/devices)
   async getDraft(userId: string, draftKey: string): Promise<{ payload: unknown; updatedAt: string } | null> {
     const admin = getSupabaseAdmin();
-    const { data } = await admin
+    const { data, error } = await admin
       .from('form_drafts')
       .select('payload, updated_at')
       .eq('user_id', userId)
       .eq('draft_key', draftKey)
       .maybeSingle<{ payload: unknown; updated_at: string }>();
+    assertNoDbError(error, 'Không thể tải bản nháp.');
     if (!data) return null;
     return { payload: data.payload, updatedAt: data.updated_at };
   },
@@ -2100,23 +2517,30 @@ export const supabaseData = {
 
   async deleteDraft(userId: string, draftKey: string) {
     const admin = getSupabaseAdmin();
-    await admin.from('form_drafts').delete().eq('user_id', userId).eq('draft_key', draftKey);
+    const { error } = await admin
+      .from('form_drafts')
+      .delete()
+      .eq('user_id', userId)
+      .eq('draft_key', draftKey);
+    assertNoDbError(error, 'Không thể xóa bản nháp.');
   },
 
   async deleteMember(params: { actor: AuthUser; id: string }) {
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin
+    const { data: existing, error: findErr } = await admin
       .from('members')
       .select('*')
       .eq('id', params.id)
       .maybeSingle<MemberRow>();
+    assertNoDbError(findErr, 'Không thể kiểm tra hồ sơ thành viên.');
     if (!existing) throw Object.assign(new Error('Không tìm thấy thành viên.'), { status: 404 });
 
     if (existing.user_id === params.actor.id) {
       throw Object.assign(new Error('Không thể tự xóa hồ sơ của mình.'), { status: 400 });
     }
 
-    await admin.from('members').delete().eq('id', params.id);
+    const { error: delErr } = await admin.from('members').delete().eq('id', params.id);
+    assertNoDbError(delErr, 'Không thể xóa hồ sơ thành viên.');
     await appendSupabaseAuditLog({
       actorId: params.actor.id,
       actorName: params.actor.name,
@@ -2137,7 +2561,8 @@ export const supabaseData = {
       const from = Math.max(0, options.offset || 0);
       query = query.range(from, from + options.limit - 1);
     }
-    const { data } = await query.returns<DocumentRow[]>();
+    const { data, error } = await query.returns<DocumentRow[]>();
+    assertNoDbError(error, 'Không thể tải danh sách tài liệu.');
     return (data || []).map(mapDocumentRow);
   },
 
@@ -2189,11 +2614,12 @@ export const supabaseData = {
 
   async downloadDocument(id: string): Promise<{ doc: StudyDocument; downloads: number }> {
     const admin = getSupabaseAdmin();
-    const { data: doc } = await admin
+    const { data: doc, error: findErr } = await admin
       .from('documents')
       .select('*')
       .eq('id', id)
       .maybeSingle<DocumentRow>();
+    assertNoDbError(findErr, 'Không thể tìm tài liệu.');
     if (!doc) throw Object.assign(new Error('Không tìm thấy tài liệu.'), { status: 404 });
 
     const { data: newCount } = await admin.rpc('increment_document_downloads', { doc_id: id });
@@ -2203,11 +2629,12 @@ export const supabaseData = {
 
   async deleteDocument(params: { actor: AuthUser; id: string }) {
     const admin = getSupabaseAdmin();
-    const { data: doc } = await admin
+    const { data: doc, error: findErr } = await admin
       .from('documents')
       .select('*')
       .eq('id', params.id)
       .maybeSingle<DocumentRow>();
+    assertNoDbError(findErr, 'Không thể kiểm tra tài liệu.');
     if (!doc) throw Object.assign(new Error('Không tìm thấy tài liệu.'), { status: 404 });
 
     const isOwner = doc.author_id === params.actor.id;
@@ -2216,7 +2643,8 @@ export const supabaseData = {
       throw Object.assign(new Error('Bạn không có quyền xóa tài liệu này.'), { status: 403 });
     }
 
-    await admin.from('documents').delete().eq('id', params.id);
+    const { error: delErr } = await admin.from('documents').delete().eq('id', params.id);
+    assertNoDbError(delErr, 'Không thể xóa tài liệu.');
     await appendSupabaseAuditLog({
       actorId: params.actor.id,
       actorName: params.actor.name,
@@ -2237,7 +2665,8 @@ export const supabaseData = {
       const from = Math.max(0, options.offset || 0);
       query = query.range(from, from + options.limit - 1);
     }
-    const { data } = await query.returns<GalleryRow[]>();
+    const { data, error } = await query.returns<GalleryRow[]>();
+    assertNoDbError(error, 'Không thể tải thư viện ảnh.');
     return (data || []).map(mapGalleryRow);
   },
 
@@ -2280,14 +2709,16 @@ export const supabaseData = {
 
   async deleteGalleryItem(params: { actor: AuthUser; id: string }) {
     const admin = getSupabaseAdmin();
-    const { data: existing } = await admin
+    const { data: existing, error: findErr } = await admin
       .from('gallery')
       .select('*')
       .eq('id', params.id)
       .maybeSingle<GalleryRow>();
+    assertNoDbError(findErr, 'Không thể kiểm tra ảnh.');
     if (!existing) throw Object.assign(new Error('Không tìm thấy ảnh.'), { status: 404 });
 
-    await admin.from('gallery').delete().eq('id', params.id);
+    const { error: delErr } = await admin.from('gallery').delete().eq('id', params.id);
+    assertNoDbError(delErr, 'Không thể xóa ảnh khỏi thư viện.');
     await appendSupabaseAuditLog({
       actorId: params.actor.id,
       actorName: params.actor.name,
@@ -2307,7 +2738,7 @@ export const supabaseData = {
     scope: 'portal' | 'dm';
     userId: string;
     fileName: string;
-    buffer: Buffer;
+    buffer: Uint8Array;
     mimeType: string;
   }): Promise<{ url: string; storagePath: string }> {
     const admin = getSupabaseAdmin();
@@ -2333,7 +2764,7 @@ export const supabaseData = {
     if (params.scope === 'dm') {
       const { data: signedData, error: signErr } = await admin.storage
         .from(bucket)
-        .createSignedUrl(storagePath, 60 * 60 * 24 * 7);
+        .createSignedUrl(storagePath, SIGNED_URL_TTL_SECONDS);
       if (signErr || !signedData?.signedUrl) {
         throw Object.assign(new Error('Không thể tạo liên kết bảo mật cho tệp tin nhắn riêng.'), {
           status: 500,
@@ -2384,7 +2815,7 @@ export const supabaseData = {
     if (params.scope === 'dm') {
       const { data: signedRead } = await admin.storage
         .from(bucket)
-        .createSignedUrl(objectPath, 60 * 60 * 24 * 7);
+        .createSignedUrl(objectPath, SIGNED_URL_TTL_SECONDS);
       readUrl = signedRead?.signedUrl || '';
     } else {
       readUrl = admin.storage.from(bucket).getPublicUrl(objectPath).data?.publicUrl || '';
@@ -2403,19 +2834,17 @@ export const supabaseData = {
     downloadName: string
   ): Promise<string | null> {
     const admin = getSupabaseAdmin();
-    if (storedPath.startsWith('https://')) {
-      return storedPath;
-    }
-    let bucket = 'uploads';
-    let objectPath = storedPath;
-    if (storedPath.startsWith('uploads:')) {
-      bucket = 'uploads';
-      objectPath = storedPath.slice('uploads:'.length);
-    } else if (storedPath.startsWith('private-attachments:')) {
-      bucket = 'private-attachments';
-      objectPath = storedPath.slice('private-attachments:'.length);
-    } else if (!storedPath.includes('/')) {
-      objectPath = `portal/${storedPath}`;
+    const parsedRef = extractStorageRef(storedPath);
+    let bucket: 'uploads' | 'private-attachments' = parsedRef?.bucket || 'uploads';
+    let objectPath = parsedRef?.objectPath || storedPath;
+
+    if (!parsedRef) {
+      if (storedPath.startsWith('https://') || storedPath.startsWith('http://')) {
+        return storedPath;
+      }
+      if (!storedPath.includes('/')) {
+        objectPath = `portal/${storedPath}`;
+      }
     }
 
     const { data, error } = await admin.storage
@@ -2425,7 +2854,7 @@ export const supabaseData = {
     return data.signedUrl;
   },
 
-  async tryUploadToStorage(fileName: string, buffer: Buffer, mimeType: string): Promise<string | null> {
+  async tryUploadToStorage(fileName: string, buffer: Uint8Array, mimeType: string): Promise<string | null> {
     try {
       const res = await this.uploadToStorageStrict({
         scope: 'portal',
@@ -2441,146 +2870,19 @@ export const supabaseData = {
   },
 
   /**
-   * Idempotent migration from data/store.json into Supabase (never deletes existing data).
+   * Idempotent migration from local DATA_DIR/store.json & UPLOAD_DIR into Supabase (Node-only).
    */
-  async migrateLocalStoreToSupabase(actor?: AuthUser): Promise<{
-    migratedMembers: number;
-    migratedAnnouncements: number;
-    migratedDocuments: number;
-    migratedGallery: number;
-    note: string;
-  }> {
-    const admin = getSupabaseAdmin();
-    const storeFile = path.resolve(process.cwd(), 'data', 'store.json');
-    const localState = fs.existsSync(storeFile)
-      ? store.getState()
-      : store.getState();
-
-    let migratedMembers = 0;
-    let migratedAnnouncements = 0;
-    let migratedDocuments = 0;
-    let migratedGallery = 0;
-
-    // 1. Migrate members by student_code (preserve existing)
-    const { data: existingMembers } = await admin
-      .from('members')
-      .select('student_code')
-      .returns<Array<{ student_code: string }>>();
-    const existingCodes = new Set((existingMembers || []).map((m) => m.student_code));
-
-    for (const m of localState.members) {
-      if (!existingCodes.has(m.studentCode)) {
-        const { error } = await admin.from('members').insert({
-          name: m.name,
-          role: m.role,
-          system_role: m.systemRole,
-          student_code: m.studentCode,
-          subjects: m.subjects,
-          bio: m.bio,
-          motto: m.motto,
-          achievements: m.achievements,
-          accent_color: m.accentColor,
-          is_leader: Boolean(m.isLeader),
-          joined_at: m.joinedAt,
-        });
-        if (!error) migratedMembers++;
-      }
+  async migrateLocalStoreToSupabase(
+    actor?: AuthUser,
+    options?: { skipSampleMembers?: boolean }
+  ) {
+    const localBackend = getLocalFallbackBackend();
+    if (!localBackend) {
+      throw Object.assign(
+        new Error('Chức năng chuyển dữ liệu từ tệp cục bộ chỉ khả dụng khi chạy trên máy chủ Node.js cục bộ.'),
+        { status: 400 }
+      );
     }
-
-    // 2. Migrate announcements (matching title + created_at)
-    const { data: existingAnns } = await admin
-      .from('announcements')
-      .select('title, created_at')
-      .returns<Array<{ title: string; created_at: string }>>();
-    const annKeys = new Set((existingAnns || []).map((a) => `${a.title}|${a.created_at}`));
-
-    for (const a of localState.announcements) {
-      const key = `${a.title}|${a.createdAt}`;
-      if (!annKeys.has(key)) {
-        const { error } = await admin.from('announcements').insert({
-          title: a.title,
-          content: a.content,
-          category: a.category,
-          is_pinned: a.isPinned,
-          is_important: Boolean(a.isImportant),
-          author_id: null,
-          author_name: a.authorName,
-          author_role: a.authorSystemRole,
-          created_at: a.createdAt,
-        });
-        if (!error) migratedAnnouncements++;
-      }
-    }
-
-    // 3. Migrate documents
-    const { data: existingDocs } = await admin
-      .from('documents')
-      .select('title, file_name')
-      .returns<Array<{ title: string; file_name: string }>>();
-    const docKeys = new Set((existingDocs || []).map((d) => `${d.title}|${d.file_name}`));
-
-    for (const d of localState.documents) {
-      const key = `${d.title}|${d.fileName}`;
-      if (!docKeys.has(key)) {
-        const { error } = await admin.from('documents').insert({
-          title: d.title,
-          description: d.description,
-          subject: d.subject,
-          format: d.format,
-          file_name: d.fileName,
-          file_size: d.fileSize,
-          uploaded_file_path: d.uploadedFilePath || null,
-          preview_content: d.previewContent,
-          author_id: null,
-          author_name: d.authorName,
-          author_system_role: d.authorSystemRole,
-          downloads: d.downloads,
-          created_at: d.createdAt,
-        });
-        if (!error) migratedDocuments++;
-      }
-    }
-
-    // 4. Migrate gallery
-    const { data: existingGallery } = await admin
-      .from('gallery')
-      .select('title, image_url')
-      .returns<Array<{ title: string; image_url: string }>>();
-    const galKeys = new Set((existingGallery || []).map((g) => `${g.title}|${g.image_url}`));
-
-    for (const g of localState.gallery) {
-      const key = `${g.title}|${g.imageUrl}`;
-      if (!galKeys.has(key)) {
-        const { error } = await admin.from('gallery').insert({
-          title: g.title,
-          description: g.description,
-          event_tag: g.eventTag,
-          image_url: g.imageUrl,
-          photographer: g.photographer,
-          author_id: null,
-          captured_at: g.capturedAt,
-        });
-        if (!error) migratedGallery++;
-      }
-    }
-
-    if (actor) {
-      await appendSupabaseAuditLog({
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        action: 'Chuyển dữ liệu sang Supabase',
-        targetType: 'system',
-        details: `Đã chuyển ${migratedMembers} thành viên, ${migratedAnnouncements} thông báo, ${migratedDocuments} tài liệu, ${migratedGallery} ảnh sang Supabase.`,
-      });
-    }
-
-    return {
-      migratedMembers,
-      migratedAnnouncements,
-      migratedDocuments,
-      migratedGallery,
-      note: 'Tài khoản chứa mật khẩu băm scrypt cục bộ cần được Admin tạo lại hoặc xác nhận mật khẩu lần đầu trên Supabase Auth để đảm bảo bảo mật.',
-    };
+    return await localBackend.migrateLocalToSupabase(actor, options);
   },
 };

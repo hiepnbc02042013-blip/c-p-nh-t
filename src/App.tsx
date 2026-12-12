@@ -15,17 +15,36 @@ import {
   UserCircle,
   WifiOff,
   KeyRound,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { BrandLogoMark, MemberAvatar, RoleBadge } from './components/BrandMark';
 import { AuthModal } from './components/AuthModal';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { AIAssistantDrawer } from './components/AIAssistantDrawer';
+import { VoiceCallOverlay } from './components/VoiceCallOverlay';
 import { useOnlineStatus } from './hooks/useAutoSave';
 import { usePresence } from './hooks/usePresence';
+import { useVoiceCall } from './hooks/useVoiceCall';
 import { HomePage } from './pages/HomePage';
-import { apiGet, clearAuthSession, setAuthToken } from './lib/api';
+import {
+  apiGet,
+  apiUrl,
+  clearAuthSession,
+  getAuthToken,
+  isAuthHttpError,
+  isNetworkFailure,
+  refreshAccessTokenSafe,
+  setAuthToken,
+  subscribeAuthSync,
+} from './lib/api';
 import { getCachedPublicData, invalidatePublicCache, setCachedPublicData } from './lib/cache';
+import {
+  flushOfflineQueue,
+  getOfflineQueueCount,
+  subscribeOfflineQueue,
+} from './lib/offlineQueue';
 import { startSilentRepublishSync } from './lib/republishSync';
 import { getSupabaseClient } from './lib/supabase';
 
@@ -107,6 +126,9 @@ export default function App() {
   const [loadingData, setLoadingData] = useState(true);
   const isOnline = useOnlineStatus();
   const [wasOffline, setWasOffline] = useState(false);
+  const [pendingQueueCount, setPendingQueueCount] = useState(0);
+  const [syncingQueue, setSyncingQueue] = useState(false);
+  const [unconfiguredServerless, setUnconfiguredServerless] = useState(false);
   const { onlineUserIds, lastSeenMap } = usePresence(user, isOnline);
 
   const [toast, setToast] = useState<{
@@ -122,6 +144,21 @@ export default function App() {
       setToast((prev) => (prev?.id === id ? null : prev));
     }, 3600);
   }, []);
+
+  const {
+    callState,
+    remoteAudioRef,
+    startCall,
+    acceptCall,
+    rejectCall,
+    endCall,
+    toggleMute,
+    retryRemoteAudioPlayback,
+    dismissCallBanner,
+  } = useVoiceCall(user, showToast);
+
+  const isVoiceCallActive =
+    callState.connectionPhase !== 'idle' && callState.connectionPhase !== 'ended';
 
   const navItems = useMemo<Array<{ id: PageId; label: string }>>(() => {
     const base: Array<{ id: PageId; label: string }> = [
@@ -190,6 +227,17 @@ export default function App() {
           apiGet<StudyDocument[]>('/api/documents'),
           apiGet<GalleryItem[]>('/api/gallery'),
         ]);
+        if (
+          !s ||
+          typeof s !== 'object' ||
+          !Array.isArray(a) ||
+          !Array.isArray(p) ||
+          !Array.isArray(m) ||
+          !Array.isArray(d) ||
+          !Array.isArray(g)
+        ) {
+          throw new Error('Dữ liệu nhận về từ máy chủ không hợp lệ.');
+        }
         setCachedPublicData('public:stats', s);
         setCachedPublicData('public:announcements', a);
         setCachedPublicData('public:members', m);
@@ -202,61 +250,183 @@ export default function App() {
         setDocuments(d);
         setGallery(g);
       } catch (err: any) {
-        showToast(err?.message || 'Không thể tải dữ liệu từ máy chủ.', 'error');
+        if (!options?.allowCache || announcements.length === 0) {
+          showToast(err?.message || 'Không thể tải dữ liệu từ máy chủ.', 'error');
+        }
       } finally {
         setLoadingData(false);
       }
     },
-    [showToast]
+    [showToast, announcements.length]
   );
 
   useEffect(() => {
     void refreshAll({ allowCache: true });
+    fetch(apiUrl('/api/health'), { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((health) => {
+        if (health?.storageMode === 'unconfigured-serverless') {
+          setUnconfiguredServerless(true);
+        }
+      })
+      .catch(() => {});
   }, [refreshAll]);
 
-  // Hydrate persistent Supabase Auth session across page reloads & sync logout
+  // Hydrate persistent Auth session across reloads/tab closes & sync login/logout across tabs
   useEffect(() => {
     let cancelled = false;
     let unsubscribeAuth: (() => void) | undefined;
 
-    (async () => {
+    const hydrateCurrentSession = async () => {
       const supabase = await getSupabaseClient();
-      if (!supabase || cancelled) return;
+      if (cancelled) return;
 
-      const { data } = await supabase.auth.getSession();
-      if (data.session?.access_token) {
-        setAuthToken(data.session.access_token);
+      if (!supabase) {
+        const localToken = getAuthToken();
+        if (!localToken) {
+          setUser(null);
+          return;
+        }
         try {
           const me = await apiGet<{ user: AuthUser }>('/api/auth/me');
           if (!cancelled && me?.user) {
             setUser(me.user);
           }
-        } catch {
-          if (!cancelled) {
-            setAuthToken(null);
+        } catch (err) {
+          if (!cancelled && isAuthHttpError(err)) {
+            await clearAuthSession({ broadcast: false });
             setUser(null);
           }
         }
+        return;
       }
 
+      let { data } = await supabase.auth.getSession();
+      let accessToken = data.session?.access_token || null;
+
+      // If session token is near expiry or missing, try silent refreshSession before giving up
+      const expiresAtMs = data.session?.expires_at ? data.session.expires_at * 1000 : 0;
+      if (accessToken && expiresAtMs > 0 && expiresAtMs - Date.now() < 60_000) {
+        const refreshed = await refreshAccessTokenSafe();
+        if (refreshed) accessToken = refreshed;
+      }
+
+      if (accessToken) {
+        setAuthToken(accessToken);
+        try {
+          const me = await apiGet<{ user: AuthUser }>('/api/auth/me');
+          if (!cancelled && me?.user) {
+            setUser(me.user);
+          }
+        } catch (err) {
+          if (!cancelled && isAuthHttpError(err)) {
+            await clearAuthSession({ broadcast: false });
+            setUser(null);
+            showToast(
+              'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại — tài khoản và dữ liệu của bạn vẫn được giữ nguyên.',
+              'error'
+            );
+          } else if (!cancelled && isNetworkFailure(err)) {
+            // Keep session intact while offline or reconnecting
+          }
+          // Preserve session on transient 5xx/rollover errors during Republish
+        }
+      } else {
+        setAuthToken(null);
+        setUser(null);
+      }
+    };
+
+    void (async () => {
+      await hydrateCurrentSession();
+      const supabase = await getSupabaseClient();
+      if (!supabase || cancelled) return;
+
       const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
-        if (event === 'SIGNED_OUT' || !session?.access_token) {
+        if (event === 'SIGNED_OUT') {
           setAuthToken(null);
           setUser(null);
-        } else if (event === 'TOKEN_REFRESHED' && session.access_token) {
+        } else if (event === 'TOKEN_REFRESHED' && session?.access_token) {
           setAuthToken(session.access_token);
+        } else if (event === 'SIGNED_IN' && session?.access_token) {
+          setAuthToken(session.access_token);
+          void hydrateCurrentSession();
         }
       });
       unsubscribeAuth = () => listener.subscription.unsubscribe();
     })();
 
+    const unsubscribeCrossTab = subscribeAuthSync((action) => {
+      if (cancelled) return;
+      if (action === 'SIGNED_OUT') {
+        void clearAuthSession({ broadcast: false }).then(() => {
+          if (!cancelled) {
+            setUser(null);
+            setChatPeerId(null);
+            setPage((curr) =>
+              curr === 'admin' || curr === 'leader' || curr === 'profile' || curr === 'messages'
+                ? 'home'
+                : curr
+            );
+          }
+        });
+      } else if (action === 'SIGNED_IN' || action === 'TOKEN_REFRESHED') {
+        void hydrateCurrentSession();
+      }
+    });
+
     return () => {
       cancelled = true;
       if (unsubscribeAuth) unsubscribeAuth();
+      unsubscribeCrossTab();
     };
   }, []);
 
-  // Auto-resync data when reconnecting from offline state
+  const userRef = useRef(user);
+  userRef.current = user;
+
+  const runOfflineQueueFlush = useCallback(
+    async (targetUserId?: string) => {
+      const uid = targetUserId || userRef.current?.id;
+      if (!uid) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (getOfflineQueueCount(uid) === 0) {
+        setPendingQueueCount(0);
+        return;
+      }
+      setSyncingQueue(true);
+      try {
+        const res = await flushOfflineQueue(uid);
+        setPendingQueueCount(res.remaining);
+        if (res.flushed > 0) {
+          await refreshAll({ allowCache: false });
+          showToast(`Đã đồng bộ ${res.flushed} thay đổi đang chờ lên máy chủ.`, 'success');
+        }
+        if (res.discarded.length > 0) {
+          showToast(
+            `Có ${res.discarded.length} mục chờ đồng bộ không thể áp dụng: ${res.discarded[0].reason}`,
+            'error'
+          );
+        }
+      } finally {
+        setSyncingQueue(false);
+      }
+    },
+    [refreshAll, showToast]
+  );
+
+  useEffect(() => {
+    const uid = user?.id;
+    setPendingQueueCount(getOfflineQueueCount(uid));
+    if (!uid) return;
+    const unsubscribe = subscribeOfflineQueue(uid, setPendingQueueCount);
+    if (isOnline && getOfflineQueueCount(uid) > 0) {
+      void runOfflineQueueFlush(uid);
+    }
+    return unsubscribe;
+  }, [user?.id, isOnline, runOfflineQueueFlush]);
+
+  // Auto-resync data and flush offline queue when reconnecting from offline state
   useEffect(() => {
     if (!isOnline) {
       setWasOffline(true);
@@ -264,6 +434,7 @@ export default function App() {
       setWasOffline(false);
       refreshAll();
       if (user) {
+        void runOfflineQueueFlush(user.id);
         apiGet<{ user: AuthUser }>('/api/auth/me')
           .then((me) => {
             if (me?.user) setUser(me.user);
@@ -272,14 +443,15 @@ export default function App() {
       }
       showToast('Đã kết nối lại Internet — Dữ liệu đang được đồng bộ.', 'success');
     }
-  }, [isOnline, wasOffline, refreshAll, user, showToast]);
-
-  const userRef = useRef(user);
-  userRef.current = user;
+  }, [isOnline, wasOffline, refreshAll, user, showToast, runOfflineQueueFlush]);
 
   // Silent background data synchronization when app is republished or server revision updates
   useEffect(() => {
-    return startSilentRepublishSync({
+    const onRepublishSync = () => {
+      void runOfflineQueueFlush();
+    };
+    window.addEventListener('to3:republish-sync', onRepublishSync);
+    const stopSync = startSilentRepublishSync({
       onResyncData: () => refreshAll({ allowCache: false }),
       onResyncSession: async () => {
         if (!userRef.current) return;
@@ -293,12 +465,24 @@ export default function App() {
             return;
           }
           setUser(me.user);
-        } catch {
-          // keep current session state on transient restart errors
+        } catch (err) {
+          if (isAuthHttpError(err)) {
+            await clearAuthSession({ broadcast: false });
+            setUser(null);
+            showToast(
+              'Phiên đăng nhập đã hết hạn sau cập nhật. Vui lòng đăng nhập lại — mọi dữ liệu của bạn vẫn được bảo toàn.',
+              'error'
+            );
+          }
+          // Keep current session state on transient restart/5xx/network errors
         }
       },
     });
-  }, [refreshAll, showToast]);
+    return () => {
+      window.removeEventListener('to3:republish-sync', onRepublishSync);
+      stopSync();
+    };
+  }, [refreshAll, showToast, runOfflineQueueFlush]);
 
   // Supabase Realtime sync for announcements, posts, comments, members, documents, gallery, and active user's profile/role
   useEffect(() => {
@@ -334,10 +518,12 @@ export default function App() {
             }
             setUser(me.user);
           })
-          .catch(() => {
+          .catch((err) => {
             if (!active) return;
-            clearAuthSession();
-            setUser(null);
+            if (isAuthHttpError(err)) {
+              void clearAuthSession({ broadcast: false });
+              setUser(null);
+            }
           });
       }
     };
@@ -393,6 +579,7 @@ export default function App() {
     (loggedInUser: AuthUser) => {
       setUser(loggedInUser);
       refreshAll();
+      void runOfflineQueueFlush(loggedInUser.id);
       if (loggedInUser.role === 'admin') {
         setPage('admin');
       } else if (loggedInUser.role === 'leader') {
@@ -401,7 +588,7 @@ export default function App() {
         setPage((curr) => (curr === 'admin' || curr === 'leader' ? 'home' : curr));
       }
     },
-    [refreshAll]
+    [refreshAll, runOfflineQueueFlush]
   );
 
   const handleStartChat = useCallback((peerUserId: string) => {
@@ -418,10 +605,15 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    await clearAuthSession();
+    await clearAuthSession({ broadcast: true });
     setUser(null);
+    setChatPeerId(null);
     setAccountMenuOpen(false);
-    setPage((curr) => (curr === 'admin' || curr === 'leader' || curr === 'profile' ? 'home' : curr));
+    setPage((curr) =>
+      curr === 'admin' || curr === 'leader' || curr === 'profile' || curr === 'messages'
+        ? 'home'
+        : curr
+    );
     showToast('Đã đăng xuất khỏi tài khoản.', 'success');
   };
 
@@ -731,6 +923,23 @@ export default function App() {
       </header>
 
       <AnimatePresence>
+        {unconfiguredServerless && (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.2 }}
+            role="status"
+            className="overflow-hidden bg-rose-50 dark:bg-rose-950/70 border-b border-rose-200 dark:border-rose-800"
+          >
+            <div className="px-4 py-2 text-center text-xs font-medium text-rose-800 dark:text-rose-200 flex items-center justify-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>
+                Cảnh báo lưu trữ: Môi trường serverless chưa được cấu hình biến môi trường Supabase, dữ liệu mới có thể không được lưu bền vững.
+              </span>
+            </div>
+          </motion.div>
+        )}
         {!isOnline && (
           <motion.div
             initial={{ opacity: 0, height: 0 }}
@@ -743,8 +952,34 @@ export default function App() {
             <div className="px-4 py-2.5 text-center text-xs font-medium text-amber-800 dark:text-amber-200 flex items-center justify-center gap-2">
               <WifiOff className="w-4 h-4 shrink-0" />
               <span>
-                Mất kết nối Internet — Dữ liệu đang nhập của bạn vẫn được giữ nguyên và sẽ tự đồng bộ khi có mạng lại.
+                Mất kết nối Internet — Dữ liệu đang nhập của bạn vẫn được giữ nguyên
+                {pendingQueueCount > 0 ? ` (${pendingQueueCount} thay đổi đang chờ đồng bộ)` : ''} và sẽ tự đồng bộ khi có mạng lại.
               </span>
+            </div>
+          </motion.div>
+        )}
+        {isOnline && pendingQueueCount > 0 && (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.2 }}
+            role="status"
+            className="overflow-hidden bg-blue-50 dark:bg-blue-950/70 border-b border-blue-200 dark:border-blue-800"
+          >
+            <div className="px-4 py-2 text-center text-xs font-medium text-blue-800 dark:text-blue-200 flex items-center justify-center gap-3">
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${syncingQueue ? 'animate-spin' : ''}`} />
+              <span>
+                Còn {pendingQueueCount} thay đổi đã lưu ngoại tuyến đang chờ đồng bộ lên máy chủ.
+              </span>
+              <button
+                type="button"
+                disabled={syncingQueue}
+                onClick={() => void runOfflineQueueFlush()}
+                className="px-2.5 py-0.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold"
+              >
+                {syncingQueue ? 'Đang đồng bộ...' : 'Đồng bộ ngay'}
+              </button>
             </div>
           </motion.div>
         )}
@@ -815,6 +1050,8 @@ export default function App() {
                     initialPeerId={chatPeerId}
                     onlineUserIds={onlineUserIds}
                     lastSeenMap={lastSeenMap}
+                    voiceCallActive={isVoiceCallActive}
+                    onStartVoiceCall={(peer) => void startCall(peer)}
                     onRequireAuth={() => setAuthModalOpen(true)}
                     onToast={showToast}
                   />
@@ -1016,6 +1253,20 @@ export default function App() {
         user={user}
         onUserUpdated={(updatedUser) => setUser(updatedUser)}
       />
+
+      {user && (
+        <VoiceCallOverlay
+          currentUserId={user.id}
+          callState={callState}
+          remoteAudioRef={remoteAudioRef}
+          onAccept={() => void acceptCall()}
+          onReject={() => void rejectCall()}
+          onEnd={() => void endCall()}
+          onToggleMute={toggleMute}
+          onRetryAudio={() => void retryRemoteAudioPlayback()}
+          onDismiss={dismissCallBanner}
+        />
+      )}
     </div>
     </MotionConfig>
   );

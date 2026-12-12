@@ -6,3 +6,10 @@ coverage/
 *.log
 .env*
 !.env.example
+backups/
+*.backup.*
+*.dump
+*.tar.gz
+*.zip
+data/.session-secret
+*.corrupt.*.json

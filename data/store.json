@@ -12,6 +12,40 @@
       "memberId": "m-admin-99c033",
       "createdAt": "2026-12-09T13:52:40.120Z",
       "updatedAt": "2026-12-09T13:52:40.120Z"
+    },
+    {
+      "id": "u-2d6b19ea",
+      "name": "Test Alice",
+      "username": "alice_mxitzsjc",
+      "email": "",
+      "passwordHash": "4c921905bc5ec0efc0628da3c446780d:a1d7f6391a5fa2d6a55d070dfae3a87ecee9ffbd48da996af1adee3a0c6c7f339de30be90233f3d37ccc84d9250d276630de387f8cbe0b8447c2bd8e41b37a00",
+      "role": "member",
+      "locked": false,
+      "memberId": "m-4aa6bc03",
+      "createdAt": "2026-12-11T10:16:37.293Z"
+    },
+    {
+      "id": "u-22d4b458",
+      "name": "Test Bob",
+      "username": "bob_mxitzsjc",
+      "email": "",
+      "passwordHash": "ef4dad68d8ba75d608b79974a85c4892:c9175a35d5a6d3975f4f86d18787da1fac7fe947a6ca5557ab7142f46e1a30f9417c1e0f8bd2a71a6072b8141c60a7088ab292714e30bf50a4b69f2b28fdcfbd",
+      "role": "member",
+      "locked": false,
+      "memberId": "m-cdb7b3bf",
+      "createdAt": "2026-12-11T10:16:37.359Z",
+      "lastSeenAt": "2026-12-11T10:16:38.550Z"
+    },
+    {
+      "id": "u-4b4ef0bc",
+      "name": "Test Charlie",
+      "username": "charlie_mxitzsjc",
+      "email": "",
+      "passwordHash": "afd8fe35142977fdc583825a6291df6d:e4031456850293f1cdda084c0053557f6e67040a2ebd906679a86b5bf589c8a137bedc3a7e9e3670d75762285a695758e878d7e328c0d6df3e5b73433fa06b24",
+      "role": "member",
+      "locked": false,
+      "memberId": "m-0071e1e8",
+      "createdAt": "2026-12-11T10:16:37.419Z"
     }
   ],
   "members": [
@@ -187,13 +221,159 @@
       ],
       "accentColor": "blue",
       "joinedAt": "2025-09-05T07:30:00.000Z"
+    },
+    {
+      "id": "m-4aa6bc03",
+      "userId": "u-2d6b19ea",
+      "name": "Test Alice",
+      "role": "Thành viên Tổ 3",
+      "systemRole": "member",
+      "studentCode": "8C-0310",
+      "subjects": [
+        "Toán học",
+        "Ngữ văn"
+      ],
+      "bio": "Thành viên Tổ 3 lớp 8C.",
+      "motto": "Kết nối tri thức – Chia sẻ yêu thương – Cùng nhau phát triển!",
+      "achievements": [
+        "Thành viên tích cực Tổ 3"
+      ],
+      "accentColor": "blue",
+      "joinedAt": "2026-12-11T10:16:37.293Z"
+    },
+    {
+      "id": "m-cdb7b3bf",
+      "userId": "u-22d4b458",
+      "name": "Test Bob",
+      "role": "Thành viên Tổ 3",
+      "systemRole": "member",
+      "studentCode": "8C-0311",
+      "subjects": [
+        "Toán học",
+        "Ngữ văn"
+      ],
+      "bio": "Thành viên Tổ 3 lớp 8C.",
+      "motto": "Kết nối tri thức – Chia sẻ yêu thương – Cùng nhau phát triển!",
+      "achievements": [
+        "Thành viên tích cực Tổ 3"
+      ],
+      "accentColor": "indigo",
+      "joinedAt": "2026-12-11T10:16:37.358Z"
+    },
+    {
+      "id": "m-0071e1e8",
+      "userId": "u-4b4ef0bc",
+      "name": "Test Charlie",
+      "role": "Thành viên Tổ 3",
+      "systemRole": "member",
+      "studentCode": "8C-0312",
+      "subjects": [
+        "Toán học",
+        "Ngữ văn"
+      ],
+      "bio": "Thành viên Tổ 3 lớp 8C.",
+      "motto": "Kết nối tri thức – Chia sẻ yêu thương – Cùng nhau phát triển!",
+      "achievements": [
+        "Thành viên tích cực Tổ 3"
+      ],
+      "accentColor": "sky",
+      "joinedAt": "2026-12-11T10:16:37.419Z"
     }
   ],
   "announcements": [],
   "posts": [],
   "documents": [],
   "gallery": [],
-  "directMessages": [],
+  "directMessages": [
+    {
+      "id": "msg-c237afdc",
+      "senderId": "u-2d6b19ea",
+      "senderName": "Test Alice",
+      "senderSystemRole": "member",
+      "receiverId": "u-22d4b458",
+      "content": "Hi Bob!",
+      "createdAt": "2026-12-11T10:16:37.444Z"
+    },
+    {
+      "id": "msg-0d30ef55",
+      "senderId": "u-2d6b19ea",
+      "senderName": "Test Alice",
+      "senderSystemRole": "member",
+      "receiverId": "u-22d4b458",
+      "content": "",
+      "attachment": {
+        "url": "https://www.pinterest.com/pin/1234567890/",
+        "embedUrl": "https://assets.pinterest.com/ext/embed.html?id=1234567890",
+        "pinId": "1234567890",
+        "fileName": "Meme test",
+        "fileSize": "GIF",
+        "kind": "pinterest_gif"
+      },
+      "createdAt": "2026-12-11T10:16:37.469Z",
+      "reactions": {
+        "😂": [
+          "u-22d4b458"
+        ]
+      }
+    },
+    {
+      "id": "msg-f68e32d0",
+      "senderId": "u-22d4b458",
+      "senderName": "Test Bob",
+      "senderSystemRole": "member",
+      "receiverId": "u-2d6b19ea",
+      "content": "Haha meme đỉnh quá!",
+      "replyTo": {
+        "id": "msg-0d30ef55",
+        "senderId": "u-2d6b19ea",
+        "senderName": "Test Alice",
+        "content": "",
+        "attachmentKind": "pinterest_gif",
+        "attachmentFileName": "Meme test"
+      },
+      "createdAt": "2026-12-11T10:16:37.485Z"
+    },
+    {
+      "id": "msg-85d11897",
+      "senderId": "u-2d6b19ea",
+      "senderName": "Test Alice",
+      "senderSystemRole": "member",
+      "receiverId": "u-22d4b458",
+      "content": "c1",
+      "createdAt": "2026-12-11T10:16:37.502Z"
+    },
+    {
+      "id": "msg-7fea5276",
+      "senderId": "u-22d4b458",
+      "senderName": "Test Bob",
+      "senderSystemRole": "member",
+      "receiverId": "u-2d6b19ea",
+      "content": "c2",
+      "createdAt": "2026-12-11T10:16:37.504Z"
+    },
+    {
+      "id": "msg-2a12279f",
+      "senderId": "u-2d6b19ea",
+      "senderName": "Test Alice",
+      "senderSystemRole": "member",
+      "receiverId": "u-22d4b458",
+      "content": "c3",
+      "createdAt": "2026-12-11T10:16:37.507Z"
+    }
+  ],
+  "dmStreaks": [
+    {
+      "userA": "u-22d4b458",
+      "userB": "u-2d6b19ea",
+      "currentStreak": 1,
+      "longestStreak": 1,
+      "lastCompletedDate": "2026-12-11",
+      "activeDate": "2026-12-11",
+      "userAMessagedToday": true,
+      "userBMessagedToday": true,
+      "updatedAt": "2026-12-11T10:16:37.507Z"
+    }
+  ],
   "auditLogs": [
     {
       "id": "log-84308a09",
@@ -207,5 +387,7 @@
       "details": "Khởi tạo tài khoản Quản trị viên (ADMIN) cho trần hữu hiệp.",
       "createdAt": "2026-12-09T13:52:40.120Z"
     }
-  ]
+  ],
+  "drafts": {},
+  "clientRequests": {}
 }

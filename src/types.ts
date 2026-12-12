@@ -83,6 +83,7 @@ export interface MemberProfile {
   email?: string;
   isLeader?: boolean;
   lastSeenAt?: string;
+  updatedAt?: string;
 }
 
 export interface Announcement {
@@ -132,6 +133,7 @@ export interface Post {
   imageUrl?: string;
   imageCaption?: string;
   createdAt: string;
+  updatedAt?: string;
   status: 'approved' | 'hidden';
   reactions: {
     like: string[];
@@ -156,6 +158,7 @@ export interface StudyDocument {
   authorSystemRole: UserRole;
   downloads: number;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface GalleryItem {
@@ -166,17 +169,22 @@ export interface GalleryItem {
   imageUrl: string;
   photographer: string;
   capturedAt: string;
+  updatedAt?: string;
 }
 
 export const DM_REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '👏'] as const;
 
 export interface ChatAttachment {
   url: string;
+  storagePath?: string;
   fileName: string;
   fileSize: string;
-  kind: 'image' | 'video' | 'document';
+  kind: 'image' | 'video' | 'document' | 'pinterest_gif';
   posterUrl?: string;
+  posterStoragePath?: string;
   mimeType?: string;
+  pinId?: string;
+  embedUrl?: string;
 }
 
 export interface MessageQuote {
@@ -184,7 +192,7 @@ export interface MessageQuote {
   senderId: string;
   senderName: string;
   content: string;
-  attachmentKind?: 'image' | 'video' | 'document';
+  attachmentKind?: 'image' | 'video' | 'document' | 'pinterest_gif';
   attachmentFileName?: string;
 }
 
@@ -218,6 +226,21 @@ export interface PaginatedMessagesResponse {
   nextCursor: string | null;
 }
 
+export interface DmStreakSummary {
+  peerId: string;
+  currentStreak: number;
+  longestStreak: number;
+  lastCompletedDate: string | null;
+  activeDate: string;
+  myMessagedToday: boolean;
+  peerMessagedToday: boolean;
+  completedToday: boolean;
+  atRisk: boolean;
+  incrementedNow?: boolean;
+  milestoneReached?: 3 | 7 | 14 | 30 | 100 | null;
+  updatedAt: string;
+}
+
 export interface ChatPeer {
   id: string;
   name: string;
@@ -232,6 +255,7 @@ export interface ChatPeer {
   unreadCount?: number;
   isOnline?: boolean;
   lastSeenAt?: string;
+  streak?: DmStreakSummary;
 }
 
 export interface AuditLogEntry {
@@ -259,3 +283,145 @@ export interface PublicStats {
   totalAccounts?: number;
   totalAuditLogs?: number;
 }
+
+export type VoiceCallStatus =
+  | 'calling'
+  | 'ringing'
+  | 'accepted'
+  | 'rejected'
+  | 'ended'
+  | 'missed'
+  | 'failed';
+
+export type VoiceSignalType =
+  | 'call:invite'
+  | 'call:ringing'
+  | 'call:accept'
+  | 'call:reject'
+  | 'call:end'
+  | 'call:offer'
+  | 'call:answer'
+  | 'call:ice'
+  | 'call:ice-restart'
+  | 'call:status';
+
+export interface VoiceCallRelaySignal {
+  seq: number;
+  callId: string;
+  fromUserId: string;
+  type: 'call:offer' | 'call:answer' | 'call:ice' | 'call:ice-restart' | 'call:status';
+  data?: unknown;
+  call?: VoiceCallSession;
+  createdAt: string;
+}
+
+export interface VoiceCallSession {
+  id: string;
+  callerId: string;
+  callerName: string;
+  callerRole: UserRole;
+  callerAvatarUrl?: string;
+  calleeId: string;
+  calleeName: string;
+  calleeRole: UserRole;
+  calleeAvatarUrl?: string;
+  status: VoiceCallStatus;
+  createdAt: string;
+  updatedAt: string;
+  answeredAt?: string;
+  endedAt?: string;
+  endedBy?: string;
+  endReason?: string;
+  callToken?: string;
+}
+
+export interface VoiceCallIceConfig {
+  iceServers: Array<{
+    urls: string | string[];
+    username?: string;
+    credential?: string;
+  }>;
+  turnConfigured: boolean;
+  turnServerCount?: number;
+  turnWarning?: string | null;
+}
+
+export type RepublishSyncStatus =
+  | 'checking'
+  | 'backing_up'
+  | 'backup_verified'
+  | 'updating'
+  | 'syncing'
+  | 'completed'
+  | 'failed';
+
+export interface DiscoveredTableInventory {
+  name: string;
+  category: string;
+  rowCount: number;
+  hasBackupPolicy: boolean;
+  columnsCount?: number;
+}
+
+export interface DiscoveredBucketInventory {
+  name: string;
+  isPublic: boolean;
+  fileCount: number;
+  totalBytes: number;
+  hasBackupPolicy: boolean;
+}
+
+export interface RepublishSyncRun {
+  id: string;
+  previousVersion: string | null;
+  targetVersion: string;
+  buildId: string;
+  status: RepublishSyncStatus;
+  dbStatus: string;
+  storageStatus: string;
+  integrityStatus: string;
+  backupId?: string | null;
+  tablesBackedUp: number;
+  totalRows: number;
+  filesBackedUp: number;
+  totalFileBytes: number;
+  undiscoveredTables: string[];
+  undiscoveredBuckets: string[];
+  errorSummary?: string | null;
+  startedAt: string;
+  completedAt?: string | null;
+}
+
+export interface AdminSyncErrorRecord {
+  id: string;
+  stage: string;
+  message: string;
+  buildId?: string;
+  occurredAt: string;
+}
+
+export interface AdminSyncOverview {
+  currentVersion: string;
+  targetVersion: string;
+  currentBuildId: string;
+  previousBuildId?: string | null;
+  dataRevision: string;
+  status: RepublishSyncStatus;
+  dbStatus: string;
+  storageStatus: string;
+  integrityStatus: string;
+  lastBackupAt: string | null;
+  lastBackupId: string | null;
+  tablesBackedUp: number;
+  totalRowsBackedUp: number;
+  filesBackedUp: number;
+  totalFileBytes: number;
+  undiscoveredTables: string[];
+  undiscoveredBuckets: string[];
+  discoveredTables: DiscoveredTableInventory[];
+  discoveredBuckets: DiscoveredBucketInventory[];
+  republishHistory: RepublishSyncRun[];
+  syncErrors: AdminSyncErrorRecord[];
+}
+
+

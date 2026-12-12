@@ -7,6 +7,9 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   const appBuildId =
+    process.env.CF_PAGES_COMMIT_SHA ||
+    process.env.GITHUB_SHA ||
+    process.env.WORKERS_CI_COMMIT_SHA ||
     process.env.DEPLOY_ID ||
     process.env.COMMIT_REF ||
     process.env.BUILD_ID ||

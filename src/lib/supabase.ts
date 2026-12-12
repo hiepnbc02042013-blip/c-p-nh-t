@@ -1,4 +1,5 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { apiUrl } from './api';
 
 export interface PublicSupabaseConfig {
   configured: boolean;
@@ -14,8 +15,14 @@ export async function fetchPublicSupabaseConfig(): Promise<PublicSupabaseConfig>
   if (cachedConfigPromise) return cachedConfigPromise;
 
   cachedConfigPromise = (async () => {
-    const envUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
-    const envAnon = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+    const envUrl =
+      typeof import.meta !== 'undefined' && import.meta.env
+        ? (import.meta.env.VITE_SUPABASE_URL || '').trim()
+        : '';
+    const envAnon =
+      typeof import.meta !== 'undefined' && import.meta.env
+        ? (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim()
+        : '';
     if (envUrl && envAnon) {
       return {
         configured: true,
@@ -26,7 +33,7 @@ export async function fetchPublicSupabaseConfig(): Promise<PublicSupabaseConfig>
     }
 
     try {
-      const res = await fetch('/api/config/public');
+      const res = await fetch(apiUrl('/api/config/public'));
       if (res.ok) {
         return (await res.json()) as PublicSupabaseConfig;
       }

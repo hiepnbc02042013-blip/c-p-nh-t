@@ -1,14 +1,35 @@
-import crypto from 'crypto';
-import type { NextFunction, Request, Response } from 'express';
 import type { AuthUser, UserRole } from '../src/types.ts';
 import { supabaseData } from './dataModules.ts';
-import { store } from './store.ts';
+import { getLocalFallbackBackend } from './localFallback.ts';
+import {
+  constantTimeEqualString,
+  decodeBase64UrlToString,
+  encodeBase64Url,
+  getRuntimeEnv,
+  hmacSha256Base64Url,
+  randomHex,
+  verifyHmacSha256Base64Url,
+} from './runtimeEnv.ts';
 import { getSupabaseAdmin, isSupabaseConfigured } from './supabase.ts';
 
-const SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : crypto.randomBytes(32).toString('hex');
+let ephemeralRuntimeSecret: string | null = null;
+
+function resolveSessionSecret(): string {
+  const envSecret = getRuntimeEnv('SESSION_SECRET').trim();
+  if (envSecret && envSecret.length >= 16) {
+    return envSecret;
+  }
+
+  const localBackend = getLocalFallbackBackend();
+  if (localBackend) {
+    return localBackend.getSessionSecret();
+  }
+
+  if (!ephemeralRuntimeSecret) {
+    ephemeralRuntimeSecret = randomHex(32);
+  }
+  return ephemeralRuntimeSecret;
+}
 
 export interface TokenPayload {
   sub: string;
@@ -19,35 +40,25 @@ export interface TokenPayload {
   exp: number;
 }
 
-export interface AuthRequest extends Request {
-  user?: AuthUser;
-  accessToken?: string;
-}
-
 export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+  const localBackend = getLocalFallbackBackend();
+  if (!localBackend) {
+    throw new Error('Mật khẩu cục bộ không khả dụng trên môi trường Cloudflare Workers (sử dụng Supabase Auth).');
+  }
+  return localBackend.hashPassword(password);
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, keyHex] = parts;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const keyBuf = Buffer.from(keyHex, 'hex');
-  if (derived.length !== keyBuf.length) return false;
-  return crypto.timingSafeEqual(derived, keyBuf);
+  const localBackend = getLocalFallbackBackend();
+  if (!localBackend) return false;
+  return localBackend.verifyPassword(password, storedHash);
 }
 
 export function verifyConstantTime(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf-8');
-  const bufB = Buffer.from(b, 'utf-8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  return constantTimeEqualString(a, b);
 }
 
-export function signToken(user: AuthUser): string {
+export async function signTokenAsync(user: AuthUser): Promise<string> {
   const payload: TokenPayload = {
     sub: user.id,
     name: user.name,
@@ -56,28 +67,26 @@ export function signToken(user: AuthUser): string {
     memberId: user.memberId,
     exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
   };
-  const encoded = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(encoded)
-    .digest('base64url');
+  const encoded = encodeBase64Url(JSON.stringify(payload));
+  const sig = await hmacSha256Base64Url(resolveSessionSecret(), encoded);
   return `${encoded}.${sig}`;
 }
 
-export function verifyToken(token: string): AuthUser | null {
+export async function verifyLocalTokenAsync(token: string): Promise<AuthUser | null> {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [encoded, sig] = parts;
-  const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(encoded)
-    .digest('base64url');
-  if (!verifyConstantTime(sig, expectedSig)) return null;
+  const ok = await verifyHmacSha256Base64Url(resolveSessionSecret(), encoded, sig);
+  if (!ok) return null;
+
+  const localBackend = getLocalFallbackBackend();
+  if (!localBackend) return null;
+
   try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as TokenPayload;
+    const parsed = JSON.parse(decodeBase64UrlToString(encoded)) as TokenPayload;
     if (!parsed.exp || parsed.exp < Date.now()) return null;
 
-    const liveUser = store.getState().users.find((u) => u.id === parsed.sub);
+    const liveUser = localBackend.getState().users.find((u) => u.id === parsed.sub);
     if (!liveUser) {
       return null;
     }
@@ -107,64 +116,11 @@ export async function verifyTokenAsync(token: string): Promise<AuthUser | null> 
       return null;
     }
   }
-  return verifyToken(token);
-}
-
-export async function optionalAuth(req: AuthRequest, _res: Response, next: NextFunction) {
-  const header = req.headers.authorization;
-  if (header && header.startsWith('Bearer ')) {
-    const token = header.slice('Bearer '.length).trim();
-    const user = await verifyTokenAsync(token);
-    if (user && !user.locked) {
-      req.user = user;
-      req.accessToken = token;
-    }
-  }
-  next();
-}
-
-export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Vui lòng đăng nhập để thực hiện thao tác này.' });
-  }
-  const token = header.slice('Bearer '.length).trim();
-  const user = await verifyTokenAsync(token);
-  if (!user) {
-    return res.status(401).json({ error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn.' });
-  }
-  if (user.locked) {
-    return res.status(403).json({ error: 'Tài khoản của bạn đã bị khóa bởi Quản trị viên.' });
-  }
-  req.user = user;
-  req.accessToken = token;
-  next();
-}
-
-export function requireLeaderOrAdmin(req: AuthRequest, res: Response, next: NextFunction) {
-  requireAuth(req, res, () => {
-    if (req.user?.role !== 'leader' && req.user?.role !== 'admin') {
-      return res
-        .status(403)
-        .json({ error: 'Chức năng này chỉ dành cho Tổ trưởng (LEADER) hoặc Quản trị viên (ADMIN).' });
-    }
-    next();
-  });
-}
-
-export function requireAdmin(req: AuthRequest, res: Response, next: NextFunction) {
-  requireAuth(req, res, () => {
-    if (req.user?.role !== 'admin') {
-      return res
-        .status(403)
-        .json({ error: 'Bạn cần quyền Quản trị viên (ADMIN) để thực hiện thao tác này.' });
-    }
-    next();
-  });
+  return verifyLocalTokenAsync(token);
 }
 
 export function isEnvAdminConfigured(): boolean {
-  const passcode = process.env.ADMIN_PASSCODE?.trim();
+  const passcode = getRuntimeEnv('ADMIN_PASSCODE').trim();
   return Boolean(passcode && passcode.length > 0);
 }
 
@@ -174,5 +130,7 @@ export async function needsAdminSetup(): Promise<boolean> {
     return !hasAdmin;
   }
   if (isEnvAdminConfigured()) return false;
-  return !store.getState().adminCredentialHash;
+  const localBackend = getLocalFallbackBackend();
+  if (!localBackend) return true;
+  return !localBackend.getState().adminCredentialHash;
 }

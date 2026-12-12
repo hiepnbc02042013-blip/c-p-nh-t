@@ -18,7 +18,14 @@ import {
 import { MemberAvatar, RoleBadge } from '../components/BrandMark';
 import { SaveStatusBadge } from '../components/SaveStatusBadge';
 import { useLiveAutoSave } from '../hooks/useAutoSave';
-import { apiPatch, apiUpload, formatViDate } from '../lib/api';
+import {
+  apiPatch,
+  apiUpload,
+  formatViDate,
+  isConflictHttpError,
+  isNetworkFailure,
+} from '../lib/api';
+import { enqueueOfflineOperation } from '../lib/offlineQueue';
 import { optimizeImageFile } from '../utils/imageOptimizer';
 import type { AuthUser, MemberProfile, Post, StudyDocument, UserPreferences } from '../types';
 
@@ -128,6 +135,11 @@ export function MembersPage({
     [members, selectedId]
   );
 
+  const activeMemberUpdatedAtRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    activeMemberUpdatedAtRef.current = activeMember?.updatedAt || activeMember?.joinedAt;
+  }, [activeMember?.id, activeMember?.updatedAt, activeMember?.joinedAt]);
+
   const persistProfileFields = useCallback(
     async (payload: {
       memberId: string;
@@ -145,24 +157,54 @@ export function MembersPage({
         .map((s) => s.trim())
         .filter(Boolean)
         .slice(0, 5);
-      const updated = await apiPatch<MemberProfile>(`/api/members/${payload.memberId}`, {
-        name: payload.name,
-        bio: payload.bio,
-        motto: payload.motto,
-        subjects: subjects.length > 0 ? subjects : undefined,
-        accentColor: payload.accentColor,
-      });
-      if (user && onUserUpdated && user.memberId === payload.memberId) {
-        onUserUpdated({
-          ...user,
-          name: updated.name,
-          accentColor: updated.accentColor,
-          avatarUrl: updated.avatarUrl,
+      const expectedUpdatedAt = activeMemberUpdatedAtRef.current;
+
+      try {
+        const updated = await apiPatch<MemberProfile>(`/api/members/${payload.memberId}`, {
+          name: payload.name,
+          bio: payload.bio,
+          motto: payload.motto,
+          subjects: subjects.length > 0 ? subjects : undefined,
+          accentColor: payload.accentColor,
+          expectedUpdatedAt,
         });
+        activeMemberUpdatedAtRef.current = updated.updatedAt || updated.joinedAt;
+        if (user && onUserUpdated && user.memberId === payload.memberId) {
+          onUserUpdated({
+            ...user,
+            name: updated.name,
+            accentColor: updated.accentColor,
+            avatarUrl: updated.avatarUrl,
+          });
+        }
+        await onRefresh();
+      } catch (err) {
+        if (isNetworkFailure(err) && user) {
+          enqueueOfflineOperation(user.id, {
+            type: 'member:update',
+            payload: {
+              memberId: payload.memberId,
+              name: payload.name,
+              bio: payload.bio,
+              motto: payload.motto,
+              subjects: subjects.length > 0 ? subjects : undefined,
+              accentColor: payload.accentColor,
+              expectedUpdatedAt,
+            },
+          });
+        } else if (isConflictHttpError(err)) {
+          onToast(
+            err instanceof Error
+              ? err.message
+              : 'Hồ sơ vừa được cập nhật ở thiết bị khác — Đang tải bản mới nhất.',
+            'error'
+          );
+          await onRefresh();
+        }
+        throw err;
       }
-      await onRefresh();
     },
-    [onRefresh, onUserUpdated, user]
+    [onRefresh, onToast, onUserUpdated, user]
   );
 
   const profileAutoSave = useLiveAutoSave<{
@@ -175,9 +217,19 @@ export function MembersPage({
   }>(persistProfileFields, 900);
 
   const prefAutoSave = useLiveAutoSave<UserPreferences>(async (nextPrefs) => {
-    const res = await apiPatch<{ preferences: UserPreferences }>('/api/auth/preferences', nextPrefs);
-    if (user && onUserUpdated) {
-      onUserUpdated({ ...user, preferences: res.preferences });
+    try {
+      const res = await apiPatch<{ preferences: UserPreferences }>('/api/auth/preferences', nextPrefs);
+      if (user && onUserUpdated) {
+        onUserUpdated({ ...user, preferences: res.preferences });
+      }
+    } catch (err) {
+      if (isNetworkFailure(err) && user) {
+        enqueueOfflineOperation(user.id, {
+          type: 'preferences:update',
+          payload: nextPrefs,
+        });
+      }
+      throw err;
     }
   }, 300);
 

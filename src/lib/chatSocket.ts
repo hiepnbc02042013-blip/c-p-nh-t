@@ -1,6 +1,5 @@
-import { resolveAccessToken } from './api';
-import { getSupabaseClient } from './supabase';
-import type { DirectMessage } from '../types';
+import { resolveAccessToken, wsUrl } from './api';
+import type { DirectMessage, DmStreakSummary, VoiceCallSession } from '../types';
 
 export type ChatSocketEvent =
   | { type: 'auth:ok'; userId: string }
@@ -13,6 +12,14 @@ export type ChatSocketEvent =
   | { type: 'chat:ack'; clientRequestId: string; message: DirectMessage }
   | { type: 'chat:seen'; seenByUserId: string; peerId: string; seenAt: string; updatedIds: string[] }
   | { type: 'chat:error'; error: string }
+  | { type: 'dm:streak'; streak: DmStreakSummary }
+  | { type: 'call:invite'; call: VoiceCallSession }
+  | { type: 'call:status'; call: VoiceCallSession }
+  | { type: 'call:offer'; callId: string; fromUserId: string; data: RTCSessionDescriptionInit }
+  | { type: 'call:answer'; callId: string; fromUserId: string; data: RTCSessionDescriptionInit }
+  | { type: 'call:ice'; callId: string; fromUserId: string; data: RTCIceCandidateInit }
+  | { type: 'call:ice-restart'; callId: string; fromUserId: string; data?: { round?: number } }
+  | { type: 'call:error'; callId?: string; error: string }
   | { type: 'ws:reconnected' };
 
 type Listener = (event: ChatSocketEvent) => void;
@@ -49,7 +56,8 @@ function scheduleReconnect() {
   if (!shouldStayConnected || !activeUserId) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   clearReconnectTimer();
-  const delayMs = Math.min(15_000, 1000 * Math.pow(2, reconnectAttempts));
+  const baseDelay = !hasEverConnected && reconnectAttempts >= 4 ? 60_000 : 1000 * Math.pow(2, reconnectAttempts);
+  const delayMs = Math.min(hasEverConnected ? 15_000 : 60_000, baseDelay);
   reconnectAttempts = Math.min(reconnectAttempts + 1, 5);
   reconnectTimer = setTimeout(() => {
     void ensureSocketConnected();
@@ -65,14 +73,10 @@ async function ensureSocketConnected(): Promise<void> {
 
   connectingPromise = (async () => {
     try {
-      const supabase = await getSupabaseClient();
-      if (supabase || !shouldStayConnected || !activeUserId) return;
-
       const token = await resolveAccessToken();
-      if (!token || !shouldStayConnected) return;
+      if (!token || !shouldStayConnected || !activeUserId) return;
 
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws/chat`);
+      const ws = new WebSocket(wsUrl('/ws/chat'));
       socket = ws;
       socketAuthed = false;
 

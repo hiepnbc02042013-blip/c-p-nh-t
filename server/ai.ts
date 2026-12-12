@@ -1,10 +1,11 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { supabaseData } from './dataModules.ts';
-import { store } from './store.ts';
+import { getLocalFallbackBackend } from './localFallback.ts';
+import { getRuntimeEnv } from './runtimeEnv.ts';
 import { isSupabaseConfigured } from './supabase.ts';
 
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = getRuntimeEnv('GEMINI_API_KEY').trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error(
       'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng thiết lập khóa API trong mục biến môi trường / Secrets.'
@@ -38,6 +39,7 @@ function formatAiError(err: unknown): Error {
 }
 
 async function buildTo3Context(): Promise<string> {
+  const localBackend = getLocalFallbackBackend();
   const [announcements, documents, members, posts] = isSupabaseConfigured()
     ? await Promise.all([
         supabaseData.listAnnouncements({ limit: 6 }),
@@ -45,15 +47,17 @@ async function buildTo3Context(): Promise<string> {
         supabaseData.listMembers(),
         supabaseData.listPosts(false, { limit: 5 }),
       ])
-    : (() => {
-        const s = store.getState();
-        return [
-          s.announcements.slice(0, 6),
-          s.documents.slice(0, 10),
-          s.members,
-          s.posts.filter((p) => p.status === 'approved').slice(0, 5),
-        ] as const;
-      })();
+    : localBackend
+      ? (() => {
+          const s = localBackend.getState();
+          return [
+            s.announcements.slice(0, 6),
+            s.documents.slice(0, 10),
+            s.members,
+            s.posts.filter((p) => p.status === 'approved').slice(0, 5),
+          ] as const;
+        })()
+      : ([[], [], [], []] as const);
 
   const announcementsText = announcements
     .slice(0, 6)
@@ -222,7 +226,7 @@ export async function suggestPostContent(topic: string, tone: string): Promise<s
 
     const text = response.text?.trim();
     if (!text) {
-      throw new Error('Không thể tạo gợi ý bài đăng lúc này.');
+      throw new Error('Không thể tạo gợi ý bài viết lúc này.');
     }
     return text;
   } catch (err) {

@@ -28,6 +28,50 @@ export function useOnlineStatus(): boolean {
   return online;
 }
 
+const DRAFT_BACKUP_PREFIX = 'to3_draft_backup:';
+
+interface LocalDraftBackup<T> {
+  payload: T;
+  updatedAt: string;
+}
+
+export function readLocalDraftBackup<T>(draftKey: string): LocalDraftBackup<T> | null {
+  if (!draftKey || typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(`${DRAFT_BACKUP_PREFIX}${draftKey}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LocalDraftBackup<T>>;
+    if (parsed && parsed.payload && typeof parsed.updatedAt === 'string') {
+      return { payload: parsed.payload as T, updatedAt: parsed.updatedAt };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeLocalDraftBackup<T>(draftKey: string, payload: T): void {
+  if (!draftKey || typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const entry: LocalDraftBackup<T> = {
+      payload,
+      updatedAt: new Date().toISOString(),
+    };
+    window.localStorage.setItem(`${DRAFT_BACKUP_PREFIX}${draftKey}`, JSON.stringify(entry));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function removeLocalDraftBackup(draftKey: string): void {
+  if (!draftKey || typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(`${DRAFT_BACKUP_PREFIX}${draftKey}`);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 interface UseServerDraftOptions<T> {
   enabled: boolean;
   draftKey: string;
@@ -64,7 +108,7 @@ export function useServerDraft<T extends Record<string, unknown>>({
 
   const serializedValue = JSON.stringify(value);
 
-  // Restore saved draft from Supabase/server whenever draftKey becomes enabled
+  // Restore saved draft from Supabase/server or newer local backup whenever draftKey becomes enabled
   useEffect(() => {
     if (!enabled || !draftKey) {
       hydratedKeyRef.current = null;
@@ -74,29 +118,47 @@ export function useServerDraft<T extends Record<string, unknown>>({
 
     let cancelled = false;
     (async () => {
+      const localBackup = readLocalDraftBackup<T>(draftKey);
+      let serverDraft: { payload: T; updatedAt: string } | null = null;
       try {
         const res = await apiGet<{ draft: { payload: T; updatedAt: string } | null }>(
           `/api/drafts/${encodeURIComponent(draftKey)}`
         );
-        if (cancelled) return;
-        hydratedKeyRef.current = draftKey;
-        if (res.draft && res.draft.payload) {
-          suppressNextSaveRef.current = true;
-          lastSavedJsonRef.current = JSON.stringify(res.draft.payload);
-          onRestoreRef.current(res.draft.payload);
-          setRestoredFromServer(true);
-          setLastSavedAt(res.draft.updatedAt);
-          setStatus('saved');
-        } else {
-          lastSavedJsonRef.current = '';
-          setRestoredFromServer(false);
-          setStatus('idle');
-        }
+        serverDraft = res.draft && res.draft.payload ? res.draft : null;
       } catch {
-        // Leave user input intact; mark hydrated so editing can still auto-save
-        if (!cancelled) {
-          hydratedKeyRef.current = draftKey;
-        }
+        serverDraft = null;
+      }
+
+      if (cancelled) return;
+      hydratedKeyRef.current = draftKey;
+
+      const localMs = localBackup ? Date.parse(localBackup.updatedAt) : NaN;
+      const serverMs = serverDraft ? Date.parse(serverDraft.updatedAt) : NaN;
+      const useLocalBackup = Boolean(
+        localBackup &&
+          (!serverDraft ||
+            (Number.isFinite(localMs) && (!Number.isFinite(serverMs) || localMs > serverMs)))
+      );
+
+      if (useLocalBackup && localBackup) {
+        suppressNextSaveRef.current = false;
+        lastSavedJsonRef.current = serverDraft ? JSON.stringify(serverDraft.payload) : '';
+        onRestoreRef.current(localBackup.payload);
+        setRestoredFromServer(true);
+        setLastSavedAt(localBackup.updatedAt);
+        setStatus(typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'saving');
+      } else if (serverDraft) {
+        suppressNextSaveRef.current = true;
+        lastSavedJsonRef.current = JSON.stringify(serverDraft.payload);
+        removeLocalDraftBackup(draftKey);
+        onRestoreRef.current(serverDraft.payload);
+        setRestoredFromServer(true);
+        setLastSavedAt(serverDraft.updatedAt);
+        setStatus('saved');
+      } else {
+        lastSavedJsonRef.current = '';
+        setRestoredFromServer(false);
+        setStatus('idle');
       }
     })();
 
@@ -112,6 +174,7 @@ export function useServerDraft<T extends Record<string, unknown>>({
       const json = JSON.stringify(targetPayload);
 
       if (!latestHasContentRef.current) {
+        removeLocalDraftBackup(draftKey);
         if (lastSavedJsonRef.current) {
           try {
             await apiDelete(`/api/drafts/${encodeURIComponent(draftKey)}`);
@@ -124,6 +187,8 @@ export function useServerDraft<T extends Record<string, unknown>>({
         }
         return;
       }
+
+      writeLocalDraftBackup(draftKey, targetPayload);
 
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         setStatus('offline');
@@ -140,6 +205,7 @@ export function useServerDraft<T extends Record<string, unknown>>({
           { payload: targetPayload }
         );
         lastSavedJsonRef.current = json;
+        removeLocalDraftBackup(draftKey);
         setLastSavedAt(res.draft?.updatedAt || new Date().toISOString());
         setStatus('saved');
         setErrorMessage(null);
@@ -169,6 +235,7 @@ export function useServerDraft<T extends Record<string, unknown>>({
     }
 
     if (!hasContent) {
+      removeLocalDraftBackup(draftKey);
       if (lastSavedJsonRef.current) {
         const timer = window.setTimeout(() => {
           void flushDraftNow();
@@ -179,7 +246,13 @@ export function useServerDraft<T extends Record<string, unknown>>({
       return;
     }
 
-    if (serializedValue === lastSavedJsonRef.current) return;
+    if (serializedValue === lastSavedJsonRef.current) {
+      removeLocalDraftBackup(draftKey);
+      return;
+    }
+
+    // Persist local backup immediately so tab close or offline reload never drops edits
+    writeLocalDraftBackup(draftKey, latestValueRef.current);
 
     if (!isOnline) {
       setStatus('offline');
@@ -212,6 +285,7 @@ export function useServerDraft<T extends Record<string, unknown>>({
     const flushIfDirty = () => {
       if (!latestHasContentRef.current) return;
       if (JSON.stringify(latestValueRef.current) !== lastSavedJsonRef.current) {
+        writeLocalDraftBackup(draftKey, latestValueRef.current);
         void flushDraftNow();
       }
     };
@@ -233,6 +307,9 @@ export function useServerDraft<T extends Record<string, unknown>>({
     setRestoredFromServer(false);
     setStatus('idle');
     setErrorMessage(null);
+    if (draftKey) {
+      removeLocalDraftBackup(draftKey);
+    }
     if (!enabled || !draftKey) return;
     try {
       await apiDelete(`/api/drafts/${encodeURIComponent(draftKey)}`);

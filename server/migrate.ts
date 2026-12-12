@@ -1,5 +1,5 @@
 import dotenv from 'dotenv';
-import { supabaseData } from './dataModules.ts';
+import { migrateNodeLocalStoreToSupabase } from './nodeLocalBackend.ts';
 import { getMissingSupabaseEnvVars, isSupabaseConfigured } from './supabase.ts';
 
 dotenv.config();
@@ -12,7 +12,7 @@ async function run() {
     );
     process.exit(1);
   }
-  const result = await supabaseData.migrateLocalStoreToSupabase();
+  const result = await migrateNodeLocalStoreToSupabase();
   console.log('Kết quả chuyển dữ liệu sang Supabase:', result);
 }
 
